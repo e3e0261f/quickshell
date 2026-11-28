@@ -1,11 +1,12 @@
 use evdev::{EventSummary, KeyCode};
 use std::io::Write;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc,
 };
 use std::thread;
+use std::time::{Duration, Instant};
 
 fn parse_ptm_key(raw: &str) -> Option<(KeyCode, &'static str)> {
     match raw.trim().to_lowercase().as_str() {
@@ -90,39 +91,197 @@ fn parse_ptm_key(raw: &str) -> Option<(KeyCode, &'static str)> {
     }
 }
 
-fn set_mic_mute(muted: bool, debug: bool) {
-    let val_num = if muted { "1" } else { "0" };
-    let val_pamixer = if muted { "-m" } else { "-u" };
-    // 同時靜音 PipeWire (wpctl 預設輸入源 + 所有 Audio/Source 節點) 與 PulseAudio/PipeWire-Pulse (pactl 所有非 monitor 輸入源)，避免多麥克風或藍牙耳麥漏音
-    let cmd = format!(
-        "if command -v wpctl >/dev/null 2>&1; then \
-            wpctl set-mute @DEFAULT_AUDIO_SOURCE@ {v} 2>/dev/null || true; \
-            for id in $(wpctl status 2>/dev/null | awk '/^Audio/{{a=1}} /^Video|^Settings/{{a=0}} a && /Sources:/{{f=1;next}} f && /(Filters|Streams|Sinks|Endpoints):/{{f=0}} f{{for(i=1;i<=NF;i++) if($i ~ /^[0-9]+\\.$/){{sub(/\\.$/,\"\",$i); print $i; break}}}}'); do \
-                wpctl set-mute \"$id\" {v} 2>/dev/null || true; \
-            done; \
-         fi; \
-         if command -v pactl >/dev/null 2>&1; then \
-            pactl set-source-mute @DEFAULT_SOURCE@ {v} 2>/dev/null || true; \
-            for s in $(pactl list short sources 2>/dev/null | awk '$2 !~ /\\.monitor$/ {{print $1}}'); do \
-                pactl set-source-mute \"$s\" {v} 2>/dev/null || true; \
-            done; \
-         fi; \
-         if ! command -v wpctl >/dev/null 2>&1 && ! command -v pactl >/dev/null 2>&1 && command -v pamixer >/dev/null 2>&1; then \
-            pamixer --default-source {p} 2>/dev/null || true; \
-         fi",
-        v = val_num,
-        p = val_pamixer
-    );
-    let st = Command::new("sh").args(["-c", &cmd]).status();
+struct SharedState {
+    desired_muted: AtomicBool,
+    seq: AtomicU64,
+}
+
+struct AudioCache {
+    has_wpctl: bool,
+    has_pactl: bool,
+    has_pamixer: bool,
+    wpctl_sources: Vec<String>,
+    pactl_sources: Vec<String>,
+    last_refresh: Instant,
+}
+
+fn cmd_exists(bin: &str) -> bool {
+    Command::new("which")
+        .arg(bin)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_or(false, |s| s.success())
+}
+
+fn query_wpctl_sources() -> Vec<String> {
+    let Ok(out) = Command::new("wpctl").arg("status").stderr(Stdio::null()).output() else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut in_audio = false;
+    let mut in_sources = false;
+    let mut ids = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Audio") {
+            in_audio = true;
+            in_sources = false;
+            continue;
+        }
+        if trimmed.starts_with("Video") || trimmed.starts_with("Settings") {
+            in_audio = false;
+            in_sources = false;
+            continue;
+        }
+        if !in_audio {
+            continue;
+        }
+        if trimmed.contains("Sources:") {
+            in_sources = true;
+            continue;
+        }
+        if in_sources
+            && (trimmed.contains("Filters:")
+                || trimmed.contains("Streams:")
+                || trimmed.contains("Sinks:")
+                || trimmed.contains("Endpoints:"))
+        {
+            in_sources = false;
+            continue;
+        }
+        if in_sources {
+            for tok in trimmed.split_whitespace() {
+                if let Some(num) = tok.strip_suffix('.') {
+                    if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                        ids.push(num.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn query_pactl_sources() -> Vec<String> {
+    let Ok(out) = Command::new("pactl")
+        .args(["list", "short", "sources"])
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut ids = Vec::new();
+    for line in text.lines() {
+        let mut cols = line.split_whitespace();
+        let Some(id) = cols.next() else { continue };
+        let Some(name) = cols.next() else { continue };
+        if !name.ends_with(".monitor") {
+            ids.push(id.to_string());
+        }
+    }
+    ids
+}
+
+impl AudioCache {
+    fn new() -> Self {
+        let has_wpctl = cmd_exists("wpctl");
+        let has_pactl = cmd_exists("pactl");
+        let has_pamixer = !has_wpctl && !has_pactl && cmd_exists("pamixer");
+        let wpctl_sources = if has_wpctl { query_wpctl_sources() } else { Vec::new() };
+        let pactl_sources = if has_pactl { query_pactl_sources() } else { Vec::new() };
+        Self {
+            has_wpctl,
+            has_pactl,
+            has_pamixer,
+            wpctl_sources,
+            pactl_sources,
+            last_refresh: Instant::now(),
+        }
+    }
+
+    fn refresh_if_stale(&mut self) {
+        if self.last_refresh.elapsed() < Duration::from_secs(5) {
+            return;
+        }
+        if self.has_wpctl {
+            self.wpctl_sources = query_wpctl_sources();
+        }
+        if self.has_pactl {
+            self.pactl_sources = query_pactl_sources();
+        }
+        self.last_refresh = Instant::now();
+    }
+
+    fn apply_mute(&mut self, muted: bool, shared: &SharedState, expected_seq: u64, debug: bool) {
+        let val = if muted { "1" } else { "0" };
+        // 1. 最優先直呼預設音訊源（無 sh -c 開銷，約 2-4ms 完成）
+        if self.has_wpctl {
+            let _ = Command::new("wpctl")
+                .args(["set-mute", "@DEFAULT_AUDIO_SOURCE@", val])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        if shared.seq.load(Ordering::SeqCst) != expected_seq {
+            return;
+        }
+        if self.has_pactl {
+            let _ = Command::new("pactl")
+                .args(["set-source-mute", "@DEFAULT_SOURCE@", val])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        } else if self.has_pamixer {
+            let pval = if muted { "-m" } else { "-u" };
+            let _ = Command::new("pamixer")
+                .args(["--default-source", pval])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+
+        // 2. 補充靜音其他緩存輸入源（如藍牙耳麥或額外麥克風），若期間有新按鍵事件立刻中斷切換
+        for id in &self.wpctl_sources {
+            if shared.seq.load(Ordering::SeqCst) != expected_seq {
+                return;
+            }
+            let _ = Command::new("wpctl")
+                .args(["set-mute", id, val])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        for id in &self.pactl_sources {
+            if shared.seq.load(Ordering::SeqCst) != expected_seq {
+                return;
+            }
+            let _ = Command::new("pactl")
+                .args(["set-source-mute", id, val])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+
+        if debug {
+            eprintln!(
+                "[PTM-DEBUG] applied mic -> {} (wpctl={:?} pactl={:?})",
+                if muted { "MUTED" } else { "LIVE" },
+                self.wpctl_sources,
+                self.pactl_sources
+            );
+        }
+    }
+}
+
+fn notify_state(muted: bool, shared: &SharedState, worker: &thread::Thread) {
+    shared.desired_muted.store(muted, Ordering::SeqCst);
+    shared.seq.fetch_add(1, Ordering::SeqCst);
     println!("STATE|{}", if muted { "MUTED" } else { "LIVE" });
     let _ = std::io::stdout().flush();
-    if debug {
-        eprintln!(
-            "[PTM-DEBUG] mic -> {} (sh={:?})",
-            if muted { "MUTED" } else { "LIVE" },
-            st.map(|s| s.code())
-        );
-    }
+    worker.unpark();
 }
 
 fn main() {
@@ -159,8 +318,34 @@ fn main() {
         }
     };
 
-    // 啟動時確保麥克風處於可通話初始狀態
-    set_mic_mute(false, debug);
+    let shared = Arc::new(SharedState {
+        desired_muted: AtomicBool::new(false),
+        seq: AtomicU64::new(1),
+    });
+
+    // 專用背景音訊執行緒：合併快速連按事件，絕不阻塞 evdev 讀取
+    let mut cache = AudioCache::new();
+    cache.apply_mute(false, &shared, 1, debug);
+    println!("STATE|LIVE");
+    let _ = std::io::stdout().flush();
+
+    let worker_shared = Arc::clone(&shared);
+    let worker_handle = thread::spawn(move || {
+        let mut last_seq = worker_shared.seq.load(Ordering::SeqCst);
+        let mut cache = cache;
+        loop {
+            let cur_seq = worker_shared.seq.load(Ordering::SeqCst);
+            if cur_seq != last_seq {
+                let target_muted = worker_shared.desired_muted.load(Ordering::SeqCst);
+                last_seq = cur_seq;
+                cache.apply_mute(target_muted, &worker_shared, cur_seq, debug);
+                continue;
+            }
+            cache.refresh_if_stale();
+            thread::park_timeout(Duration::from_secs(5));
+        }
+    });
+    let worker_thread = worker_handle.thread().clone();
 
     let held_count = Arc::new(AtomicUsize::new(0));
     let mut dev_count: usize = 0;
@@ -192,6 +377,8 @@ fn main() {
         }
 
         let count = Arc::clone(&held_count);
+        let st = Arc::clone(&shared);
+        let wt = worker_thread.clone();
         thread::spawn(move || {
             let mut dev_held = false;
             loop {
@@ -203,12 +390,12 @@ fn main() {
                                     if val == 1 && !dev_held {
                                         dev_held = true;
                                         if count.fetch_add(1, Ordering::SeqCst) == 0 {
-                                            set_mic_mute(true, debug);
+                                            notify_state(true, &st, &wt);
                                         }
                                     } else if val == 0 && dev_held {
                                         dev_held = false;
                                         if count.fetch_sub(1, Ordering::SeqCst) == 1 {
-                                            set_mic_mute(false, debug);
+                                            notify_state(false, &st, &wt);
                                         }
                                     }
                                 }
@@ -216,11 +403,8 @@ fn main() {
                         }
                     }
                     Err(_) => {
-                        if dev_held {
-                            dev_held = false;
-                            if count.fetch_sub(1, Ordering::SeqCst) == 1 {
-                                set_mic_mute(false, debug);
-                            }
+                        if dev_held && count.fetch_sub(1, Ordering::SeqCst) == 1 {
+                            notify_state(false, &st, &wt);
                         }
                         break;
                     }

@@ -1055,10 +1055,8 @@ ShellRoot {
     function startPtmProcessNow() {
         var k = root.normalizePtmKey(root.ptmKey) || "v";
         root.ptmMuted = false;
-        var muteOnCmd = root.ptmMuteShellCmd(true);
-        var muteOffCmd = root.ptmMuteShellCmd(false);
         var pyCode = [
-            "import sys, os, glob, fcntl, struct, selectors, subprocess, signal",
+            "import sys, os, glob, fcntl, struct, selectors, subprocess, signal, threading, shutil, time",
             "KEY_MAP = {",
             " 'a':30,'b':48,'c':46,'d':32,'e':18,'f':33,'g':34,'h':35,'i':23,'j':36,'k':37,'l':38,'m':50,",
             " 'n':49,'o':24,'p':25,'q':16,'r':19,'s':31,'t':20,'u':22,'v':47,'w':17,'x':45,'y':21,'z':44,",
@@ -1071,18 +1069,55 @@ ShellRoot {
             "tname = sys.argv[1] if len(sys.argv) > 1 else 'v'",
             "tcode = KEY_MAP.get(tname)",
             "if tcode is None: print('ERR|unsupported_key:' + tname, flush=True); sys.exit(1)",
-            "CMD_ON = sys.argv[2]",
-            "CMD_OFF = sys.argv[3]",
+            "HAS_WPCTL = shutil.which('wpctl') is not None",
+            "HAS_PACTL = shutil.which('pactl') is not None",
+            "HAS_PAMIXER = (not HAS_WPCTL and not HAS_PACTL and shutil.which('pamixer') is not None)",
+            "def get_pactl_sources():",
+            " if not HAS_PACTL: return []",
+            " try:",
+            "  out = subprocess.check_output(['pactl','list','short','sources'], text=True, stderr=subprocess.DEVNULL)",
+            "  return [ln.split()[0] for ln in out.splitlines() if len(ln.split()) >= 2 and not ln.split()[1].endswith('.monitor')]",
+            " except Exception: return []",
+            "state_lock = threading.Lock(); wake_ev = threading.Event(); desired = [False]; seq = [0]",
+            "pactl_srcs = get_pactl_sources(); last_ref = [time.monotonic()]",
+            "def run_q(args):",
+            " try: subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)",
+            " except Exception: pass",
+            "def apply_mute(m, my_seq):",
+            " v = '1' if m else '0'",
+            " if HAS_WPCTL: run_q(['wpctl','set-mute','@DEFAULT_AUDIO_SOURCE@',v])",
+            " if seq[0] != my_seq: return",
+            " if HAS_PACTL:",
+            "  run_q(['pactl','set-source-mute','@DEFAULT_SOURCE@',v])",
+            "  for s in pactl_srcs:",
+            "   if seq[0] != my_seq: return",
+            "   run_q(['pactl','set-source-mute',s,v])",
+            " elif HAS_PAMIXER: run_q(['pamixer','--default-source','-m' if m else '-u'])",
+            "def worker():",
+            " last_seq = 0",
+            " while True:",
+            "  wake_ev.wait(5.0); wake_ev.clear()",
+            "  while True:",
+            "   with state_lock:",
+            "    cur_seq = seq[0]; target = desired[0]",
+            "   if cur_seq == last_seq: break",
+            "   last_seq = cur_seq; apply_mute(target, cur_seq)",
+            "  if time.monotonic() - last_ref[0] >= 5.0:",
+            "   pactl_srcs[:] = get_pactl_sources(); last_ref[0] = time.monotonic()",
             "def set_mute(m):",
-            " subprocess.run(['sh','-c', CMD_ON if m else CMD_OFF])",
+            " with state_lock: desired[0] = m; seq[0] += 1",
             " print('STATE|' + ('MUTED' if m else 'LIVE'), flush=True)",
+            " wake_ev.set()",
             "try: open('/tmp/albion_ptm_py.pid','w').write(str(os.getpid()))",
             "except Exception: pass",
+            "threading.Thread(target=worker, daemon=True).start()",
             "set_mute(False)",
             "def on_exit(sig, frm):",
             " try: os.remove('/tmp/albion_ptm_py.pid')",
             " except Exception: pass",
-            " set_mute(False); sys.exit(0)",
+            " if HAS_WPCTL: run_q(['wpctl','set-mute','@DEFAULT_AUDIO_SOURCE@','0'])",
+            " if HAS_PACTL: run_q(['pactl','set-source-mute','@DEFAULT_SOURCE@','0'])",
+            " print('STATE|LIVE', flush=True); sys.exit(0)",
             "signal.signal(signal.SIGTERM, on_exit); signal.signal(signal.SIGINT, on_exit)",
             "sel = selectors.DefaultSelector(); opened = []",
             "for p in sorted(glob.glob('/dev/input/event*')):",
@@ -1132,8 +1167,8 @@ ShellRoot {
             "  [ -x \"$BIN\" ] || chmod +x \"$BIN\" 2>/dev/null || true; " +
             "  if [ -x \"$BIN\" ]; then exec \"$BIN\" --key \"$1\" 2>&1; fi; " +
             "fi; " +
-            "exec python3 -u -c \"$2\" \"$1\" \"$3\" \"$4\" 2>&1",
-            "_", k, pyCode, muteOnCmd, muteOffCmd
+            "exec python3 -u -c \"$2\" \"$1\" 2>&1",
+            "_", k, pyCode
         ];
         root.appendCombatLog("PTM", "啟動 Push-to-Mute (key=" + k + ")");
         ptmRunner.running = true;
