@@ -563,13 +563,18 @@ Item {
                             Item {
                                 width: parent.width; height: 24
                                 Row {
-                                    anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; spacing: 6
+                                    anchors.left: parent.left; anchors.right: ptmRightRow.left; anchors.rightMargin: 6
+                                    anchors.verticalCenter: parent.verticalCenter; spacing: 6
                                     Text {
+                                        width: parent.width
+                                        elide: Text.ElideRight
                                         text: (rootContext && rootContext.ptmMuted)
-                                            ? "🎙️✕ 麥克風靜音中"
+                                            ? ((rootContext && rootContext.ptmToggleMode) ? "🎙️✕ 持續靜音鎖定中" : "🎙️✕ 麥克風靜音中")
                                             : ((rootContext && rootContext.ptmEnabled)
-                                                ? (rootContext.ptmRunningReal ? "🎙️ Push-to-Mute 就緒" : "⚠️ Push-to-Mute 未運行 (點擊重試)")
-                                                : "🎙️ Push-to-Mute (按住靜音)")
+                                                ? (rootContext.ptmRunningReal
+                                                    ? ((rootContext && rootContext.ptmToggleMode) ? "🎙️ 切換靜音就緒" : "🎙️ 按住靜音就緒")
+                                                    : "⚠️ Push-to-Mute 未運行 (點擊重試)")
+                                                : ((rootContext && rootContext.ptmToggleMode) ? "🎙️ Push-to-Mute (切換持續)" : "🎙️ Push-to-Mute (按住靜音)"))
                                         color: (rootContext && rootContext.ptmMuted)
                                             ? "#fda4af"
                                             : ((rootContext && rootContext.ptmEnabled)
@@ -586,11 +591,12 @@ Item {
                                 }
 
                                 Row {
-                                    anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 6
+                                    id: ptmRightRow
+                                    anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 5
 
                                     Rectangle {
                                         visible: !!(rootContext && rootContext.ptmMuted)
-                                        width: 44; height: 20; radius: 5; color: "#4c0519"; border.color: "#fb7185"; border.width: 1
+                                        width: 36; height: 20; radius: 5; color: "#4c0519"; border.color: "#fb7185"; border.width: 1
                                         Text { anchors.centerIn: parent; text: "解除"; color: "#ffe4e6"; font.pixelSize: 9; font.bold: true }
                                         MouseArea {
                                             anchors.fill: parent; cursorShape: Qt.PointingHandCursor
@@ -598,8 +604,28 @@ Item {
                                         }
                                     }
 
+                                    // 模式切換開關：按住靜音 vs 切換持續靜音
                                     Rectangle {
-                                        width: ptmBadgeTxt.implicitWidth + 14; height: 20; radius: 5
+                                        readonly property bool isToggle: !!(rootContext && rootContext.ptmToggleMode)
+                                        width: ptmModeTxt.implicitWidth + 12; height: 20; radius: 5
+                                        color: isToggle ? "#2e1065" : "#27272a"
+                                        border.color: isToggle ? themeContext.geminiPurple : "#3f3f46"
+                                        border.width: 1
+                                        Text {
+                                            id: ptmModeTxt
+                                            anchors.centerIn: parent
+                                            text: parent.isToggle ? "切換" : "按住"
+                                            color: parent.isToggle ? "#e9d5ff" : "#d4d4d8"
+                                            font.pixelSize: 9; font.bold: true
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                            onClicked: if (rootContext) rootContext.ptmToggleMode = !rootContext.ptmToggleMode
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        width: ptmBadgeTxt.implicitWidth + 12; height: 20; radius: 5
                                         color: tab3.ptmKeyPickerOpen ? "#172554" : "#27272a"
                                         border.color: tab3.ptmKeyPickerOpen ? themeContext.geminiCyan : "#3f3f46"
                                         border.width: 1

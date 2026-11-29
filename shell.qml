@@ -60,6 +60,14 @@ ShellRoot {
         }
         if (root.coordsLoaded) saveCoords();
     }
+    onPtmToggleModeChanged: {
+        appendCombatLog("PTM", "Push-to-Mute 模式 -> " + (root.ptmToggleMode ? "切換持續靜音" : "按住靜音"));
+        if (root.ptmEnabled) {
+            root.ptmLastError = "";
+            launchPtm();
+        }
+        if (root.coordsLoaded) saveCoords();
+    }
 
     property bool caffeineActive: false
     property int sleepMinutes: 30
@@ -73,8 +81,27 @@ ShellRoot {
     property bool systemMuted: false
     property bool ptmEnabled: false
     property string ptmKey: "v"
+    property bool ptmToggleMode: false
     property bool ptmMuted: false
+    property bool ptmOsdVisible: false
     property bool ptmRestartPending: false
+
+    Timer {
+        id: ptmOsdTimer
+        interval: 3000
+        repeat: false
+        onTriggered: root.ptmOsdVisible = false
+    }
+
+    onPtmMutedChanged: {
+        if (root.ptmMuted) {
+            root.ptmOsdVisible = true;
+            ptmOsdTimer.restart();
+        } else {
+            ptmOsdTimer.stop();
+            root.ptmOsdVisible = false;
+        }
+    }
     property string ptmBackendInfo: ""
     property string ptmLastError: ""
     property string currentWifi: "未連接"
@@ -609,6 +636,7 @@ ShellRoot {
             "netmonPin": root.netmonPin,
             "ptmEnabled": root.ptmEnabled,
             "ptmKey": root.ptmKey,
+            "ptmToggleMode": root.ptmToggleMode,
             "activeTab": root.savedActiveTab,
             "cardLarge": root.savedCardLarge
         };
@@ -692,6 +720,7 @@ ShellRoot {
                             var loadedPtmKey = root.normalizePtmKey(obj.ptmKey);
                             if (loadedPtmKey) root.ptmKey = loadedPtmKey;
                         }
+                        if (obj.ptmToggleMode !== undefined) root.ptmToggleMode = !!obj.ptmToggleMode;
                         if (obj.activeTab !== undefined) root.savedActiveTab = Math.max(0, Math.min(3, parseInt(obj.activeTab, 10) || 0));
                         if (obj.cardLarge !== undefined) root.savedCardLarge = !!obj.cardLarge;
                         if (obj.autoClicker !== undefined) root.autoClickerEnabled = !!obj.autoClicker;
@@ -705,7 +734,7 @@ ShellRoot {
                 root.appendCombatLog(
                     "CONFIG",
                     (parsedOk ? "已載入持久化設定" : "初始化預設設定") +
-                    " | spamKeys=[" + root.spamKeys.join(",") + "] autoQ=" + root.autoQActive + " autoClicker=" + root.autoClickerEnabled + " ptm=" + root.ptmEnabled + "(" + root.ptmKey + ")"
+                    " | spamKeys=[" + root.spamKeys.join(",") + "] autoQ=" + root.autoQActive + " autoClicker=" + root.autoClickerEnabled + " ptm=" + root.ptmEnabled + "(" + root.ptmKey + ",toggle=" + root.ptmToggleMode + ")"
                 );
                 if (!parsedOk || data === "{}") {
                     root.saveCoords();
@@ -1033,6 +1062,10 @@ ShellRoot {
 
     function ptmUnmuteNow() {
         root.ptmMuted = false;
+        if (root.ptmEnabled && root.ptmToggleMode) {
+            launchPtm();
+            return;
+        }
         ptmUnmuteProc.command = ["sh", "-c", root.ptmMuteShellCmd(false)];
         ptmUnmuteProc.running = false;
         ptmUnmuteProc.running = true;
@@ -1054,6 +1087,8 @@ ShellRoot {
 
     function startPtmProcessNow() {
         var k = root.normalizePtmKey(root.ptmKey) || "v";
+        var modeArg = root.ptmToggleMode ? "--toggle" : "--hold";
+        var modePy = root.ptmToggleMode ? "toggle" : "hold";
         root.ptmMuted = false;
         var pyCode = [
             "import sys, os, glob, fcntl, struct, selectors, subprocess, signal, threading, shutil, time",
@@ -1067,6 +1102,7 @@ ShellRoot {
             " 'up':103,'down':108,'left':105,'right':106,'mousemiddle':0x112,'mouse4':0x113,'mouse5':0x114",
             "}",
             "tname = sys.argv[1] if len(sys.argv) > 1 else 'v'",
+            "toggle_mode = (len(sys.argv) > 2 and sys.argv[2] == 'toggle')",
             "tcode = KEY_MAP.get(tname)",
             "if tcode is None: print('ERR|unsupported_key:' + tname, flush=True); sys.exit(1)",
             "HAS_WPCTL = shutil.which('wpctl') is not None",
@@ -1134,8 +1170,8 @@ ShellRoot {
             "  else: os.close(fd)",
             " except Exception: pass",
             "if not opened: print('ERR|no_evdev_device_for:' + tname, flush=True); sys.exit(1)",
-            "print(f'READY|{tname}|py_evdev|devs={len(opened)}', flush=True)",
-            "EV_FMT = '@llHHi'; EV_SZ = struct.calcsize(EV_FMT); held = set()",
+            "print(f'READY|{tname}|py_evdev|mode={\"toggle\" if toggle_mode else \"hold\"}|devs={len(opened)}', flush=True)",
+            "EV_FMT = '@llHHi'; EV_SZ = struct.calcsize(EV_FMT); held = set(); toggled_muted = [False]",
             "while True:",
             " for key, _ in sel.select():",
             "  try: data = os.read(key.fd, EV_SZ * 16)",
@@ -1144,17 +1180,22 @@ ShellRoot {
             "   sel.unregister(key.fd)",
             "   if key.fd in held:",
             "    held.discard(key.fd)",
-            "    if not held: set_mute(False)",
+            "    if not held and not toggle_mode: set_mute(False)",
             "   continue",
             "  for off in range(0, len(data) - EV_SZ + 1, EV_SZ):",
             "   _, _, typ, code, val = struct.unpack_from(EV_FMT, data, off)",
             "   if typ == 1 and code == tcode:",
             "    if val == 1 and key.fd not in held:",
             "     held.add(key.fd)",
-            "     if len(held) == 1: set_mute(True)",
+            "     if len(held) == 1:",
+            "      if toggle_mode:",
+            "       toggled_muted[0] = not toggled_muted[0]",
+            "       set_mute(toggled_muted[0])",
+            "      else:",
+            "       set_mute(True)",
             "    elif val == 0 and key.fd in held:",
             "     held.discard(key.fd)",
-            "     if not held: set_mute(False)"
+            "     if not held and not toggle_mode: set_mute(False)"
         ].join("\n");
 
         ptmRunner.command = [
@@ -1165,12 +1206,12 @@ ShellRoot {
             "[ -x \"$BIN\" ] || BIN=\"$HOME/.config/quickshell/albion-ptm\"; " +
             "if [ -e \"$BIN\" ]; then " +
             "  [ -x \"$BIN\" ] || chmod +x \"$BIN\" 2>/dev/null || true; " +
-            "  if [ -x \"$BIN\" ]; then exec \"$BIN\" --key \"$1\" 2>&1; fi; " +
+            "  if [ -x \"$BIN\" ]; then exec \"$BIN\" --key \"$1\" \"$3\" 2>&1; fi; " +
             "fi; " +
-            "exec python3 -u -c \"$2\" \"$1\" 2>&1",
-            "_", k, pyCode
+            "exec python3 -u -c \"$2\" \"$1\" \"$4\" 2>&1",
+            "_", k, pyCode, modeArg, modePy
         ];
-        root.appendCombatLog("PTM", "啟動 Push-to-Mute (key=" + k + ")");
+        root.appendCombatLog("PTM", "啟動 Push-to-Mute (key=" + k + ", mode=" + modePy + ")");
         ptmRunner.running = true;
     }
 
@@ -1735,7 +1776,7 @@ ShellRoot {
         PanelWindow {
             required property var modelData
             screen: modelData
-            visible: root.ptmMuted
+            visible: root.ptmOsdVisible
             anchors { top: true; left: true; right: true }
             implicitHeight: 62
             exclusionMode: ExclusionMode.Ignore
@@ -1765,7 +1806,7 @@ ShellRoot {
                         anchors.verticalCenter: parent.verticalCenter
                     }
                     Text {
-                        text: "🎙️✕ 麥克風靜音中 · 鬆開 [" + String(root.ptmKey || "v").toUpperCase() + "] 恢復"
+                        text: (root.ptmToggleMode ? "🎙️✕ 持續靜音中 · 再按 [" : "🎙️✕ 麥克風靜音中 · 鬆開 [") + String(root.ptmKey || "v").toUpperCase() + "] 恢復"
                         color: "#ffe4e6"
                         font.pixelSize: 11
                         font.bold: true

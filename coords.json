@@ -36,7 +36,8 @@
   "netmonLevel": 2,
   "netmonPin": false,
   "ptmEnabled": true,
-  "ptmKey": "mouse4",
+  "ptmKey": "mouse5",
+  "ptmToggleMode": true,
   "activeTab": 3,
   "cardLarge": true
 }

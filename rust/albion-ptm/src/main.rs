@@ -288,11 +288,14 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut key_arg = String::from("v");
     let mut debug = false;
+    let mut toggle_mode = false;
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "-d" | "--debug" => debug = true,
+            "--toggle" | "-t" => toggle_mode = true,
+            "--hold" => toggle_mode = false,
             "--key" => {
                 i += 1;
                 if i < args.len() {
@@ -348,6 +351,7 @@ fn main() {
     let worker_thread = worker_handle.thread().clone();
 
     let held_count = Arc::new(AtomicUsize::new(0));
+    let toggled_muted = Arc::new(AtomicBool::new(false));
     let mut dev_count: usize = 0;
 
     for (path, mut dev) in evdev::enumerate() {
@@ -369,14 +373,16 @@ fn main() {
         dev_count += 1;
         if debug {
             eprintln!(
-                "[PTM-DEBUG] 監聽設備 [{}]: {} ({})",
+                "[PTM-DEBUG] 監聽設備 [{}] ({}): {} ({})",
                 target_name,
+                if toggle_mode { "toggle" } else { "hold" },
                 name,
                 path.display()
             );
         }
 
         let count = Arc::clone(&held_count);
+        let t_muted = Arc::clone(&toggled_muted);
         let st = Arc::clone(&shared);
         let wt = worker_thread.clone();
         thread::spawn(move || {
@@ -390,11 +396,17 @@ fn main() {
                                     if val == 1 && !dev_held {
                                         dev_held = true;
                                         if count.fetch_add(1, Ordering::SeqCst) == 0 {
-                                            notify_state(true, &st, &wt);
+                                            if toggle_mode {
+                                                let next = !t_muted.load(Ordering::SeqCst);
+                                                t_muted.store(next, Ordering::SeqCst);
+                                                notify_state(next, &st, &wt);
+                                            } else {
+                                                notify_state(true, &st, &wt);
+                                            }
                                         }
                                     } else if val == 0 && dev_held {
                                         dev_held = false;
-                                        if count.fetch_sub(1, Ordering::SeqCst) == 1 {
+                                        if count.fetch_sub(1, Ordering::SeqCst) == 1 && !toggle_mode {
                                             notify_state(false, &st, &wt);
                                         }
                                     }
@@ -403,7 +415,7 @@ fn main() {
                         }
                     }
                     Err(_) => {
-                        if dev_held && count.fetch_sub(1, Ordering::SeqCst) == 1 {
+                        if dev_held && count.fetch_sub(1, Ordering::SeqCst) == 1 && !toggle_mode {
                             notify_state(false, &st, &wt);
                         }
                         break;
@@ -418,7 +430,12 @@ fn main() {
         std::process::exit(1);
     }
 
-    println!("READY|{}|rust_evdev|devs={}", target_name, dev_count);
+    println!(
+        "READY|{}|rust_evdev|mode={}|devs={}",
+        target_name,
+        if toggle_mode { "toggle" } else { "hold" },
+        dev_count
+    );
     let _ = std::io::stdout().flush();
     loop {
         thread::park();
