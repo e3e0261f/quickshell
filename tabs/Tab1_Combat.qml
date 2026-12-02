@@ -553,15 +553,21 @@ Column {
             Item {
                 width: parent.width; height: 24
                 Row {
-                    anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; spacing: 8
+                    anchors.left: parent.left; anchors.right: coordCtrlRow.left; anchors.rightMargin: 8
+                    anchors.verticalCenter: parent.verticalCenter; spacing: 8
                     Text {
+                        width: Math.min(implicitWidth, Math.max(40, parent.width - (cpBadge.visible ? cpBadge.width + 8 : 0)))
+                        elide: Text.ElideRight
                         text: "🖱️ 鼠標點擊坐標記錄 (點擊複製 · 到任意打擊點貼上)"
                         color: themeContext ? themeContext.geminiCyan : "#38bdf8"
                         font.pixelSize: 9; font.bold: true
+                        anchors.verticalCenter: parent.verticalCenter
                     }
                     Rectangle {
+                        id: cpBadge
                         visible: rootContext && rootContext.copiedCoord !== null
                         width: cpTxt.implicitWidth + 12; height: 18; radius: 9
+                        anchors.verticalCenter: parent.verticalCenter
                         color: "#1e1b4b"; border.color: themeContext.geminiCyan; border.width: 1
                         Text {
                             id: cpTxt; anchors.centerIn: parent
@@ -572,28 +578,17 @@ Column {
                 }
 
                 Row {
+                    id: coordCtrlRow
                     anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 8
 
-                    // 全局錄製開關 (默認關閉，省電零開銷)
-                    Row {
-                        anchors.verticalCenter: parent.verticalCenter; spacing: 5
+                    // 實時光標坐標（位於全屏取點左側）
+                    Rectangle {
+                        width: liveCurTxt.implicitWidth + 16; height: 22; radius: 11
+                        color: "#1e1b4b"; border.color: themeContext.geminiCyan; border.width: 1
                         Text {
-                            text: (rootContext && rootContext.clickRecordEnabled) ? "● 全局錄製中" : "○ 全局錄製關"
-                            color: (rootContext && rootContext.clickRecordEnabled) ? "#4ade80" : "#71717a"
-                            font.pixelSize: 9; font.bold: true; anchors.verticalCenter: parent.verticalCenter
-                        }
-                        Rectangle {
-                            width: 34; height: 18; radius: 9; anchors.verticalCenter: parent.verticalCenter
-                            color: (rootContext && rootContext.clickRecordEnabled) ? "#22c55e" : "#3f3f46"
-                            Rectangle {
-                                width: 14; height: 14; radius: 7; color: "#ffffff"; y: 2
-                                x: (rootContext && rootContext.clickRecordEnabled) ? 18 : 2
-                                Behavior on x { NumberAnimation { duration: 150 } }
-                            }
-                            MouseArea {
-                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                onClicked: if (rootContext) rootContext.clickRecordEnabled = !rootContext.clickRecordEnabled
-                            }
+                            id: liveCurTxt; anchors.centerIn: parent
+                            text: "🖱️ 實時: " + (rootContext ? rootContext.liveCursorPos : "0, 0")
+                            color: "#ffffff"; font.family: "monospace"; font.pixelSize: 9; font.bold: true
                         }
                     }
 
@@ -627,7 +622,7 @@ Column {
                 Text {
                     visible: !rootContext || !rootContext.recentClicks || rootContext.recentClicks.length === 0
                     anchors.centerIn: parent
-                    text: "暫無點擊記錄 — 打開「全局錄製」開關在全屏任意點擊，或點擊「🎯 全屏取點」單次抓取"
+                    text: "暫無點擊記錄 — 點擊「🎯 全屏取點」在螢幕任意位置抓取坐標"
                     color: "#71717a"; font.pixelSize: 9
                 }
                 ListView {

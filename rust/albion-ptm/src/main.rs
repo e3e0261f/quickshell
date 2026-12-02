@@ -76,6 +76,12 @@ fn parse_ptm_key(raw: &str) -> Option<(KeyCode, &'static str)> {
         "rctrl" => Some((KeyCode::KEY_RIGHTCTRL, "rctrl")),
         "lalt" => Some((KeyCode::KEY_LEFTALT, "lalt")),
         "ralt" => Some((KeyCode::KEY_RIGHTALT, "ralt")),
+        "lsuper" | "super" | "super_l" | "lmeta" | "meta" | "meta_l" | "win" | "lwin" | "mod4" => {
+            Some((KeyCode::KEY_LEFTMETA, "lsuper"))
+        }
+        "rsuper" | "super_r" | "rmeta" | "meta_r" | "rwin" => {
+            Some((KeyCode::KEY_RIGHTMETA, "rsuper"))
+        }
         "pause" => Some((KeyCode::KEY_PAUSE, "pause")),
         "scrolllock" => Some((KeyCode::KEY_SCROLLLOCK, "scrolllock")),
         "insert" => Some((KeyCode::KEY_INSERT, "insert")),

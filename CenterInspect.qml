@@ -3,6 +3,7 @@ import QtQuick.Controls
 import Quickshell
 import Quickshell.Wayland
 import Quickshell.Io
+import Quickshell.Services.SystemTray
 import "./tabs"
 
 PanelWindow {
@@ -24,6 +25,8 @@ PanelWindow {
     onVisibleChanged: {
         if (visible) {
             rootFocusScope.forceActiveFocus();
+        } else {
+            centerWin.trayMenuVisible = false;
         }
     }
 
@@ -39,6 +42,9 @@ PanelWindow {
     property bool cardFullscreen: false
     property int customCardWidth: 0
     property int customCardHeight: 0
+    property bool trayMenuVisible: false
+    property var activeTrayMenu: null
+    property real trayMenuAnchorX: 0
 
     onActiveTabChanged: {
         if (rootContext && rootContext.savedActiveTab !== activeTab) {
@@ -108,9 +114,14 @@ PanelWindow {
     }
 
     readonly property int expandedContentHeight:
-        cardFullscreen ? Math.max(392, centerWin.height - 215) :
-        (customCardHeight > 0 ? Math.max(392, customCardHeight - 205) :
-        (cardLarge ? Math.max(392, Math.min(720, centerWin.height - 80) - 205) : 0))
+        cardFullscreen ? Math.max(392, centerWin.height - 255) :
+        (customCardHeight > 0 ? Math.max(392, customCardHeight - 245) :
+        (cardLarge ? Math.max(392, Math.min(720, centerWin.height - 80) - 245) : 0))
+
+    QsMenuOpener {
+        id: trayMenuOpener
+        menu: centerWin.activeTrayMenu
+    }
 
     Process {
         id: scriptRunner
@@ -178,7 +189,10 @@ PanelWindow {
                       (centerWin.activeTab === 1 ? themeContext.geminiGold :
                       (centerWin.activeTab === 2 ? themeContext.geminiPurple : themeContext.geminiRose))
 
-        MouseArea { anchors.fill: parent }
+        MouseArea {
+            anchors.fill: parent
+            onClicked: centerWin.trayMenuVisible = false
+        }
 
         // 右上角視窗控制按鈕組
         Row {
@@ -268,6 +282,110 @@ PanelWindow {
                         color: "#ffffff"
                         font.family: "monospace"; font.bold: true
                         font.pixelSize: centerWin.cardFullscreen ? 38 : 48
+                    }
+                }
+
+                // 常駐狀態欄：系統托盤圖標 + IME 輸入法微膠囊（位於時鐘正下方，切換標籤頁不重置圖標）
+                Rectangle {
+                    id: statusBarRect
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: Math.min(parent.width - 36, Math.max(210, statusBarRow.implicitWidth + 18))
+                    height: 30
+                    radius: 10
+                    color: "#cc18181b"
+                    border.color: "#27272a"
+                    border.width: 1
+
+                    Row {
+                        id: statusBarRow
+                        anchors.centerIn: parent
+                        spacing: 6
+
+                        Row {
+                            id: trayIconsRow
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 5
+                            Repeater {
+                                id: trayRepeater
+                                model: SystemTray.items
+                                Rectangle {
+                                    id: trayIconItem
+                                    required property var modelData
+                                    width: 22; height: 22; radius: 5
+                                    color: trayIconMouse.containsMouse ? "#27272a" : "#121216"
+                                    border.color: (centerWin.trayMenuVisible && centerWin.activeTrayMenu === modelData.menu)
+                                                  ? themeContext.geminiGold
+                                                  : (trayIconMouse.containsMouse ? "#52525b" : "#27272a")
+                                    border.width: 1
+                                    Image {
+                                        anchors.centerIn: parent
+                                        width: 14; height: 14
+                                        source: modelData.icon || ""
+                                    }
+                                    MouseArea {
+                                        id: trayIconMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: function(m) {
+                                            if (m.button === Qt.RightButton && modelData.hasMenu) {
+                                                var pt = trayIconItem.mapToItem(commandCard, trayIconItem.width / 2, 0);
+                                                centerWin.trayMenuAnchorX = pt.x;
+                                                if (centerWin.trayMenuVisible && centerWin.activeTrayMenu === modelData.menu) {
+                                                    centerWin.trayMenuVisible = false;
+                                                } else {
+                                                    centerWin.activeTrayMenu = modelData.menu;
+                                                    centerWin.trayMenuVisible = true;
+                                                }
+                                            } else {
+                                                centerWin.trayMenuVisible = false;
+                                                modelData.activate();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Text {
+                            visible: trayRepeater.count === 0
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: "托盤就緒"
+                            color: "#71717a"
+                            font.pixelSize: 9
+                        }
+
+                        Rectangle {
+                            width: 1; height: 14
+                            anchors.verticalCenter: parent.verticalCenter
+                            color: "#3f3f46"
+                        }
+
+                        Rectangle {
+                            width: imeTxt.implicitWidth + 14
+                            height: 22; radius: 6
+                            anchors.verticalCenter: parent.verticalCenter
+                            color: imeMouse.containsMouse ? "#27272a" : "#121216"
+                            border.color: imeMouse.containsMouse ? themeContext.geminiCyan : "#27272a"
+                            border.width: 1
+                            Text {
+                                id: imeTxt
+                                anchors.centerIn: parent
+                                text: "⌨ " + (rootContext ? rootContext.currentIme : "EN (英文)")
+                                color: "#e4e4e7"; font.pixelSize: 9; font.bold: true
+                            }
+                            MouseArea {
+                                id: imeMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    centerWin.trayMenuVisible = false;
+                                    scriptRunner.run("fcitx5-remote -t");
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -385,6 +503,53 @@ PanelWindow {
                         netTelemetryProc: netTelemetryProc
                         volControl: centerWin.volControl
                         soundContext: centerWin.soundContext
+                    }
+                }
+            }
+        }
+
+        // 常駐狀態欄自定義暗色托盤右鍵菜單（浮動於分頁欄之上）
+        Rectangle {
+            visible: centerWin.trayMenuVisible
+            z: 30
+            readonly property int menuCount: (trayMenuOpener.children && trayMenuOpener.children.values) ? trayMenuOpener.children.values.length : 0
+            width: 210
+            height: Math.max(32, menuCount * 24 + 10)
+            x: Math.max(16, Math.min(commandCard.width - width - 16, centerWin.trayMenuAnchorX - width / 2))
+            y: (centerWin.cardFullscreen ? 12 : 18) + statusBarRect.y + statusBarRect.height + 6
+            radius: 8
+            color: "#18181b"
+            border.color: themeContext.geminiGold
+            border.width: 1
+
+            MouseArea { anchors.fill: parent }
+
+            Column {
+                anchors.fill: parent; anchors.margins: 5; spacing: 2
+                Repeater {
+                    model: trayMenuOpener.children
+                    Rectangle {
+                        required property var modelData
+                        width: parent.width; height: modelData.isSeparator ? 5 : 22; radius: 4
+                        color: (!modelData.isSeparator && mma.containsMouse) ? "#27272a" : "transparent"
+                        Rectangle {
+                            visible: !!modelData.isSeparator
+                            anchors.centerIn: parent; width: parent.width - 8; height: 1; color: "#27272a"
+                        }
+                        Text {
+                            visible: !modelData.isSeparator
+                            anchors.left: parent.left; anchors.leftMargin: 8; anchors.verticalCenter: parent.verticalCenter
+                            width: parent.width - 16; elide: Text.ElideRight
+                            text: modelData.text || ""
+                            color: (modelData.enabled !== false) ? "#f4f4f5" : "#52525b"
+                            font.pixelSize: 10
+                        }
+                        MouseArea {
+                            id: mma
+                            visible: !modelData.isSeparator && (modelData.enabled !== false)
+                            anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                            onClicked: { modelData.triggered(); centerWin.trayMenuVisible = false; }
+                        }
                     }
                 }
             }

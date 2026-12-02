@@ -46,7 +46,7 @@ QtObject {
     property int defaultAlarmHour: 7
     property int defaultAlarmMinute: 30
     property int alarmHourStep: 1
-    property int alarmMinuteStep: 5
+    property int alarmMinuteStep: 1
 
     // 時針光體尺寸
     property int beamBaseLength: 320

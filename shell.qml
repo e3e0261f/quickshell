@@ -26,12 +26,42 @@ ShellRoot {
     property bool alarmEnabled: config.alarmEnabledDefault
     property int alarmHour: theme.defaultAlarmHour
     property int alarmMinute: theme.defaultAlarmMinute
+    property string alarmSoundFile: ""
+    readonly property bool alarmAudioPlaying: alarmAudioProc.running
+    property bool alarmPickerRestoreInspect: false
+    property real alarmPickerStartedAt: 0
+    property bool alarmPickerGotFile: false
+    property bool alarmPickerFallbackSent: false
+    property bool alarmBrowserOpen: false
+    property string alarmBrowserDir: ""
+    property string alarmBrowserParent: ""
+    property string alarmBrowserHome: ""
+    property string alarmBrowserMusic: ""
+    property string alarmBrowserDownloads: ""
+    property bool alarmBrowserShowAll: false
+    property bool alarmBrowserLoading: false
+    property var alarmBrowserEntries: []
+
+    function stepAlarmMinutes(delta) {
+        var d = parseInt(delta, 10) || 0;
+        var total = (((root.alarmHour * 60 + root.alarmMinute + d) % 1440) + 1440) % 1440;
+        root.alarmHour = Math.floor(total / 60);
+        root.alarmMinute = total % 60;
+    }
+
+    function setAlarmTimeHHMM(hh, mm) {
+        var h = ((parseInt(hh, 10) || 0) % 24 + 24) % 24;
+        var m = ((parseInt(mm, 10) || 0) % 60 + 60) % 60;
+        root.alarmHour = h;
+        root.alarmMinute = m;
+    }
 
     onBoostGlowChanged: if (root.coordsLoaded) saveCoords()
     onChimeEnabledChanged: if (root.coordsLoaded) saveCoords()
     onAlarmEnabledChanged: if (root.coordsLoaded) saveCoords()
     onAlarmHourChanged: if (root.coordsLoaded) saveCoords()
     onAlarmMinuteChanged: if (root.coordsLoaded) saveCoords()
+    onAlarmSoundFileChanged: if (root.coordsLoaded) saveCoords()
     onCaffeineActiveChanged: if (root.coordsLoaded) saveCoords()
     onSleepMinutesChanged: if (root.coordsLoaded) saveCoords()
     onCursorReturnEnabledChanged: if (root.coordsLoaded) saveCoords()
@@ -79,6 +109,170 @@ ShellRoot {
 
     property int systemVolume: 50
     property bool systemMuted: false
+    property string defaultAudioSink: ""
+    property string audioProbeStatus: "掃描中..."
+    property var volumeSlots: [
+        { "device": "@DEFAULT_SINK@", "label": "預設主輸出" },
+        { "device": "", "label": "通道 2 (未指定)" },
+        { "device": "", "label": "通道 3 (未指定)" }
+    ]
+    property var audioDevices: []
+    property var volumeStates: [
+        { "vol": 50, "muted": false, "online": true, "label": "預設主輸出", "isVirtual": false, "isDefault": true, "kind": "sink" },
+        { "vol": 0, "muted": false, "online": false, "label": "通道 2 (未指定)", "isVirtual": false, "isDefault": false, "kind": "sink" },
+        { "vol": 0, "muted": false, "online": false, "label": "通道 3 (未指定)", "isVirtual": false, "isDefault": false, "kind": "sink" }
+    ]
+
+    function normalizeVolumeSlots(arr) {
+        var defs = [
+            { "device": "@DEFAULT_SINK@", "label": "預設主輸出" },
+            { "device": "", "label": "通道 2 (未指定)" },
+            { "device": "", "label": "通道 3 (未指定)" }
+        ];
+        if (!Array.isArray(arr) || arr.length === 0) {
+            return [
+                { "device": defs[0].device, "label": defs[0].label },
+                { "device": defs[1].device, "label": defs[1].label },
+                { "device": defs[2].device, "label": defs[2].label }
+            ];
+        }
+        var count = Math.max(1, Math.min(20, arr.length));
+        var out = [];
+        for (var i = 0; i < count; i++) {
+            var item = arr[i];
+            var fallbackDev = i === 0 ? "@DEFAULT_SINK@" : "";
+            var dev = String((item && item.device !== undefined) ? item.device : fallbackDev).trim();
+            var defaultLbl = dev === "@DEFAULT_SINK@" ? "預設主輸出" : ("通道 " + (i + 1) + " (未指定)");
+            var lbl = String((item && item.label !== undefined) ? item.label : "").trim() || defaultLbl;
+            out.push({ "device": dev, "label": lbl });
+        }
+        return out;
+    }
+
+    function findAudioDeviceById(devId) {
+        if (!devId) return null;
+        var list = root.audioDevices || [];
+        if (devId === "@DEFAULT_SINK@") {
+            for (var i = 0; i < list.length; i++) {
+                if (list[i] && list[i].isDefault && list[i].kind === "sink") return list[i];
+            }
+            for (var j = 0; j < list.length; j++) {
+                if (list[j] && list[j].name === root.defaultAudioSink && list[j].kind === "sink") return list[j];
+            }
+            return null;
+        }
+        for (var k = 0; k < list.length; k++) {
+            if (list[k] && list[k].id === devId) return list[k];
+        }
+        return null;
+    }
+
+    function syncVolumeStates() {
+        var slots = (root.volumeSlots && root.volumeSlots.length > 0)
+            ? root.volumeSlots
+            : [{ "device": "@DEFAULT_SINK@", "label": "預設主輸出" }];
+        var count = Math.max(1, Math.min(20, slots.length));
+        var next = [];
+        for (var i = 0; i < count; i++) {
+            var sl = slots[i] || { "device": "", "label": "通道 " + (i + 1) + " (未指定)" };
+            var devId = String(sl.device || "");
+            var matched = findAudioDeviceById(devId);
+            if (devId === "@DEFAULT_SINK@") {
+                next.push({
+                    "vol": matched ? matched.vol : root.systemVolume,
+                    "muted": matched ? !!matched.muted : root.systemMuted,
+                    "online": true,
+                    "label": matched ? ("預設 · " + matched.desc) : (sl.label || "預設主輸出"),
+                    "isVirtual": matched ? !!matched.isVirtual : false,
+                    "isDefault": true,
+                    "kind": "sink",
+                    "pwId": matched && matched.pwId ? matched.pwId : 0
+                });
+            } else if (devId === "") {
+                next.push({
+                    "vol": 0,
+                    "muted": false,
+                    "online": false,
+                    "label": "未指定 (點擊選擇設備)",
+                    "isVirtual": false,
+                    "isDefault": false,
+                    "kind": "sink",
+                    "pwId": 0
+                });
+            } else if (matched) {
+                next.push({
+                    "vol": matched.vol,
+                    "muted": !!matched.muted,
+                    "online": true,
+                    "label": matched.desc || sl.label || devId,
+                    "isVirtual": !!matched.isVirtual,
+                    "isDefault": !!matched.isDefault,
+                    "kind": matched.kind || "sink",
+                    "pwId": matched.pwId || 0
+                });
+            } else {
+                var prev = (root.volumeStates && i < root.volumeStates.length) ? root.volumeStates[i] : null;
+                next.push({
+                    "vol": prev ? prev.vol : 50,
+                    "muted": prev ? !!prev.muted : false,
+                    "online": false,
+                    "label": sl.label || devId,
+                    "isVirtual": devId.indexOf("alsa_") !== 0 && devId.indexOf("bluez_") !== 0,
+                    "isDefault": false,
+                    "kind": devId.indexOf("source:") === 0 ? "source" : "sink",
+                    "pwId": 0
+                });
+            }
+        }
+        root.volumeStates = next;
+    }
+
+    function setVolumeSlotDevice(slotIdx, devId, devLabel) {
+        var slots = root.normalizeVolumeSlots(root.volumeSlots).slice();
+        if (slots.length === 0) return;
+        var idx = Math.max(0, Math.min(slots.length - 1, parseInt(slotIdx, 10) || 0));
+        var cleanId = String(devId || "").trim();
+        var fallbackLabel = cleanId === "@DEFAULT_SINK@" ? "預設主輸出" : (cleanId === "" ? ("通道 " + (idx + 1) + " (未指定)") : cleanId);
+        slots[idx] = {
+            "device": cleanId,
+            "label": String(devLabel || "").trim() || fallbackLabel
+        };
+        root.volumeSlots = slots;
+        root.syncVolumeStates();
+        root.saveCoords();
+        if (!audioProbeProc.running) audioProbeProc.running = true;
+    }
+
+    function addVolumeSlot() {
+        var slots = root.normalizeVolumeSlots(root.volumeSlots).slice();
+        if (slots.length >= 20) return;
+        var nextNum = slots.length + 1;
+        slots.push({
+            "device": "",
+            "label": "通道 " + nextNum + " (未指定)"
+        });
+        root.volumeSlots = slots;
+        root.syncVolumeStates();
+        root.saveCoords();
+    }
+
+    function removeVolumeSlot(slotIdx) {
+        var slots = root.normalizeVolumeSlots(root.volumeSlots).slice();
+        if (slots.length <= 1) return;
+        var idx = (slotIdx === undefined || slotIdx === null)
+            ? (slots.length - 1)
+            : Math.max(0, Math.min(slots.length - 1, parseInt(slotIdx, 10) || 0));
+        slots.splice(idx, 1);
+        root.volumeSlots = slots;
+        root.syncVolumeStates();
+        root.saveCoords();
+    }
+
+    function refreshAudioDevices() {
+        audioProbeProc.running = false;
+        audioProbeProc.running = true;
+    }
+
     property bool ptmEnabled: false
     property string ptmKey: "v"
     property bool ptmToggleMode: false
@@ -153,7 +347,7 @@ ShellRoot {
             "if [ $EC -ne 0 ] || echo \"$OUT\" | grep -qiE 'invalid|error|unknown'; then " +
             "  OUT=\"$OUT | fallback:$(hyprctl dispatch workspace " + nextWs + " 2>&1)\"; EC=$?; " +
             "fi; " +
-            "NOW_WS=$(hyprctl activeworkspace -j 2>/dev/null | python3 -c 'import sys,json; d=json.load(sys.stdin); print(str(d.get(\"id\"))+\"@\"+str(d.get(\"monitor\")))' 2>/dev/null || echo '?'); " +
+            "NOW_WS=$(hyprctl activeworkspace -j 2>/dev/null | awk '/\"id\"[ \\t]*:/ && id==\"\" {sub(/.*:[ \\t]*/,\"\"); sub(/[^0-9-].*/,\"\"); id=$0} /\"monitor\"[ \\t]*:/ && mon==\"\" {sub(/.*:[ \\t]*\"/,\"\"); sub(/\".*/,\"\"); mon=$0} END{if(id!=\"\") printf \"%s@%s\", id, mon; else print \"?\"}' 2>/dev/null || echo '?'); " +
             "echo \"cmd=" + hlCmd + " ec=$EC out=$OUT now=$NOW_WS\""
         ];
         wsSwitchProc.running = false;
@@ -379,9 +573,9 @@ ShellRoot {
         if (root.chimeEnabled && m === 0 && s === 0) {
             soundPlayer.play(theme.soundChime);
         }
-        // 航標鬧鐘觸發
-        if (root.alarmEnabled && clockObj.currentHour === ((root.alarmHour % 12) + 12) % 12 && m === root.alarmMinute && s === 0) {
-            soundPlayer.play(theme.soundAlarm);
+        // 航標鬧鐘觸發 (24 小時制 0730)
+        if (root.alarmEnabled && h24 === root.alarmHour && m === root.alarmMinute && s === 0) {
+            root.playAlarmSound();
         }
     }
 
@@ -632,11 +826,13 @@ ShellRoot {
             "alarmEnabled": root.alarmEnabled,
             "alarmHour": root.alarmHour,
             "alarmMinute": root.alarmMinute,
+            "alarmSoundFile": root.alarmSoundFile,
             "netmonLevel": root.netmonLevel,
             "netmonPin": root.netmonPin,
             "ptmEnabled": root.ptmEnabled,
             "ptmKey": root.ptmKey,
             "ptmToggleMode": root.ptmToggleMode,
+            "volumeSlots": root.volumeSlots,
             "activeTab": root.savedActiveTab,
             "cardLarge": root.savedCardLarge
         };
@@ -664,9 +860,16 @@ ShellRoot {
         saveCoordsProc.running = true;
     }
 
+    Timer {
+        id: saveCoordsDebounce
+        interval: 150
+        repeat: false
+        onTriggered: root.flushSaveCoords()
+    }
+
     function saveCoords() {
         if (!root.coordsLoaded) return;
-        flushSaveCoords();
+        saveCoordsDebounce.restart();
     }
 
     Process {
@@ -678,13 +881,14 @@ ShellRoot {
             "LOCAL_FILE=" + JSON.stringify(root.localCoordsPath) + "; " +
             "if [ -s \"$CFG_FILE\" ]; then cat \"$CFG_FILE\"; " +
             "elif [ -s \"$LOCAL_FILE\" ]; then cat \"$LOCAL_FILE\"; " +
-            "else echo '{}'; fi"
+            "else echo '__QS_COORDS_MISSING__'; fi"
         ]
         stdout: StdioCollector {
             onStreamFinished: {
                 var data = text.trim();
                 var parsedOk = false;
-                if (data) {
+                var needCreate = (data === "" || data === "{}" || data === "__QS_COORDS_MISSING__");
+                if (!needCreate) {
                     try {
                         var obj = JSON.parse(data);
                         parsedOk = true;
@@ -712,8 +916,9 @@ ShellRoot {
                         if (obj.boostGlow !== undefined) root.boostGlow = !!obj.boostGlow;
                         if (obj.chimeEnabled !== undefined) root.chimeEnabled = !!obj.chimeEnabled;
                         if (obj.alarmEnabled !== undefined) root.alarmEnabled = !!obj.alarmEnabled;
-                        if (obj.alarmHour !== undefined) root.alarmHour = ((parseInt(obj.alarmHour, 10) || 0) % 12 + 12) % 12;
+                        if (obj.alarmHour !== undefined) root.alarmHour = ((parseInt(obj.alarmHour, 10) || 0) % 24 + 24) % 24;
                         if (obj.alarmMinute !== undefined) root.alarmMinute = ((parseInt(obj.alarmMinute, 10) || 0) % 60 + 60) % 60;
+                        if (obj.alarmSoundFile !== undefined) root.alarmSoundFile = String(obj.alarmSoundFile || "");
                         if (obj.netmonLevel !== undefined) root.netmonLevel = Math.max(1, Math.min(10, parseInt(obj.netmonLevel, 10) || 2));
                         if (obj.netmonPin !== undefined) root.netmonPin = !!obj.netmonPin;
                         if (obj.ptmKey !== undefined) {
@@ -721,23 +926,28 @@ ShellRoot {
                             if (loadedPtmKey) root.ptmKey = loadedPtmKey;
                         }
                         if (obj.ptmToggleMode !== undefined) root.ptmToggleMode = !!obj.ptmToggleMode;
+                        if (obj.volumeSlots && Array.isArray(obj.volumeSlots)) {
+                            root.volumeSlots = root.normalizeVolumeSlots(obj.volumeSlots);
+                            root.syncVolumeStates();
+                        }
                         if (obj.activeTab !== undefined) root.savedActiveTab = Math.max(0, Math.min(3, parseInt(obj.activeTab, 10) || 0));
                         if (obj.cardLarge !== undefined) root.savedCardLarge = !!obj.cardLarge;
                         if (obj.autoClicker !== undefined) root.autoClickerEnabled = !!obj.autoClicker;
                         if (obj.autoQ !== undefined) root.autoQActive = !!obj.autoQ;
                         if (obj.ptmEnabled !== undefined) root.ptmEnabled = !!obj.ptmEnabled;
                     } catch(e) {
-                        root.appendCombatLog("CONFIG-ERR", "解析 coords.json 失敗: " + e);
+                        needCreate = true;
+                        root.appendCombatLog("CONFIG-ERR", "解析 coords.json 失敗，將重建預設配置: " + e);
                     }
                 }
                 root.coordsLoaded = true;
                 root.appendCombatLog(
                     "CONFIG",
-                    (parsedOk ? "已載入持久化設定" : "初始化預設設定") +
+                    (parsedOk ? "已載入持久化設定" : "未找到 coords.json，已自動建立預設配置") +
                     " | spamKeys=[" + root.spamKeys.join(",") + "] autoQ=" + root.autoQActive + " autoClicker=" + root.autoClickerEnabled + " ptm=" + root.ptmEnabled + "(" + root.ptmKey + ",toggle=" + root.ptmToggleMode + ")"
                 );
-                if (!parsedOk || data === "{}") {
-                    root.saveCoords();
+                if (needCreate) {
+                    root.flushSaveCoords();
                 }
             }
         }
@@ -800,7 +1010,12 @@ ShellRoot {
 
     readonly property string clickerBinPath: Qt.resolvedUrl("albion-clicker").toString().replace(/^file:\/\//, "")
     readonly property string qspamBinPath: Qt.resolvedUrl("albion-qspam").toString().replace(/^file:\/\//, "")
+    readonly property string qspamRustBinPath: Qt.resolvedUrl("rust/albion-qspam/target/release/albion-qspam").toString().replace(/^file:\/\//, "")
+    readonly property string qspamRustSrcPath: Qt.resolvedUrl("rust/albion-qspam/src/main.rs").toString().replace(/^file:\/\//, "")
     readonly property string ptmBinPath: Qt.resolvedUrl("albion-ptm").toString().replace(/^file:\/\//, "")
+    readonly property string ptmRustBinPath: Qt.resolvedUrl("rust/albion-ptm/target/release/albion-ptm").toString().replace(/^file:\/\//, "")
+    readonly property string recorderBinPath: Qt.resolvedUrl("albion-recorder").toString().replace(/^file:\/\//, "")
+    readonly property string recorderRustBinPath: Qt.resolvedUrl("rust/albion-recorder/target/release/albion-recorder").toString().replace(/^file:\/\//, "")
 
     property var combatDebugLogs: []
     property bool clickerRunningReal: autoClickerRunner.running
@@ -831,7 +1046,7 @@ ShellRoot {
 
     Process {
         id: startupCleanupProc
-        command: ["sh", "-c", "rm -f /tmp/q_spam_enabled /tmp/clicker_enabled /tmp/netmon_pin; pkill -x albion-qspam 2>/dev/null || true; pkill -x albion-clicker 2>/dev/null || true; pkill -x albion-ptm 2>/dev/null || true; if [ -f /tmp/albion_ptm_py.pid ]; then kill \"$(cat /tmp/albion_ptm_py.pid 2>/dev/null)\" 2>/dev/null || true; rm -f /tmp/albion_ptm_py.pid; fi; pkill -x focus-netmon 2>/dev/null || true; pkill -f '[s]leep_guard.sh' 2>/dev/null || true; " + root.ptmMuteShellCmd(false)]
+        command: ["sh", "-c", "rm -f /tmp/q_spam_enabled /tmp/clicker_enabled /tmp/netmon_pin; pkill -x albion-qspam 2>/dev/null || true; pkill -x albion-clicker 2>/dev/null || true; pkill -x albion-ptm 2>/dev/null || true; pkill -x albion-recorder 2>/dev/null || true; pkill -x focus-netmon 2>/dev/null || true; pkill -f '[s]leep_guard.sh' 2>/dev/null || true; " + root.ptmMuteShellCmd(false)]
         onExited: {
             loadCoordsProc.running = false;
             loadCoordsProc.running = true;
@@ -869,10 +1084,10 @@ ShellRoot {
         command: [
             "sh", "-c",
             "echo \"SHELL_DIR=$(dirname " + JSON.stringify(root.clickerBinPath) + ")\"; " +
-            "ls -la " + JSON.stringify(root.clickerBinPath) + " " + JSON.stringify(root.qspamBinPath) + " \"$HOME/.config/quickshell/albion-clicker\" \"$HOME/.config/quickshell/albion-qspam\" 2>&1; " +
+            "ls -la " + JSON.stringify(root.clickerBinPath) + " " + JSON.stringify(root.qspamBinPath) + " " + JSON.stringify(root.ptmBinPath) + " " + JSON.stringify(root.recorderBinPath) + " \"$HOME/.config/quickshell/albion-clicker\" \"$HOME/.config/quickshell/albion-qspam\" \"$HOME/.config/quickshell/albion-ptm\" \"$HOME/.config/quickshell/albion-recorder\" 2>&1; " +
             "echo \"LOCK_CLICKER=$( [ -e /tmp/clicker_enabled ] && echo YES || echo NO ) BTN=$(cat /tmp/clicker_btn 2>/dev/null || echo unset) LOCK_Q=$( [ -e /tmp/q_spam_enabled ] && echo YES || echo NO )\"; " +
             "ls -la /dev/uinput /tmp/.ydotool_socket \"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/.ydotool_socket\" 2>&1; " +
-            "pgrep -af 'ydotoold|albion-clicker|albion-qspam' 2>&1 || echo 'NO_DAEMON_RUNNING'"
+            "pgrep -af 'ydotoold|albion-clicker|albion-qspam|albion-ptm|albion-recorder' 2>&1 || echo 'NO_DAEMON_RUNNING'"
         ]
         stdout: SplitParser {
             onRead: function(line) {
@@ -914,17 +1129,27 @@ ShellRoot {
     function launchQSpam() {
         var cleanKeys = root.sanitizeSpamKeys(root.spamKeys);
         var keysArg = cleanKeys.length > 0 ? cleanKeys.join(",") : "q";
+
         autoQRunner.running = false;
         autoQRunner.command = [
             "sh", "-c",
+            "export PATH=\"$PATH:/run/current-system/sw/bin:/etc/profiles/per-user/$USER/bin:$HOME/.nix-profile/bin\"; " +
             "pkill -x albion-qspam 2>/dev/null || true; " +
             "touch /tmp/q_spam_enabled && " +
-            "BIN=" + JSON.stringify(root.qspamBinPath) + "; " +
-            "[ -x \"$BIN\" ] || BIN=\"$HOME/.config/quickshell/albion-qspam\"; " +
-            "if [ ! -e \"$BIN\" ]; then echo \"ERR: binary not found at $BIN\" >&2; exit 127; fi; " +
-            "if [ ! -x \"$BIN\" ]; then chmod +x \"$BIN\" 2>/dev/null || true; fi; " +
-            "echo \"LAUNCH $BIN --flag /tmp/q_spam_enabled --keys " + keysArg + "\"; " +
-            "exec \"$BIN\" --flag /tmp/q_spam_enabled --keys " + keysArg + " 2>&1"
+            "BIN=''; " +
+            "for cand in " + JSON.stringify(root.qspamRustBinPath) + " \"$HOME/.config/quickshell/rust/albion-qspam/target/release/albion-qspam\" " + JSON.stringify(root.qspamBinPath) + " \"$HOME/.config/quickshell/albion-qspam\"; do " +
+            "  if [ -e \"$cand\" ]; then " +
+            "    [ -x \"$cand\" ] || chmod +x \"$cand\" 2>/dev/null || true; " +
+            "    if [ -x \"$cand\" ] && grep -qa 'no_grab_passthrough' \"$cand\" 2>/dev/null; then BIN=\"$cand\"; break; fi; " +
+            "  fi; " +
+            "done; " +
+            "if [ -n \"$BIN\" ]; then " +
+            "  echo \"LAUNCH $BIN --flag /tmp/q_spam_enabled --emit-first --delay 180 --keys $1\"; " +
+            "  exec \"$BIN\" --flag /tmp/q_spam_enabled --emit-first --delay 180 --keys \"$1\" 2>&1; " +
+            "fi; " +
+            "echo 'ERR|no_rust_qspam_binary'; " +
+            "exit 127",
+            "_", keysArg
         ];
         autoQRunner.running = true;
     }
@@ -1000,7 +1225,12 @@ ShellRoot {
         stdout: SplitParser {
             onRead: function(line) {
                 var s = String(line).trim();
-                if (s !== "") root.appendCombatLog("QSPAM-OUT", s);
+                if (!s) return;
+                if (s === "ERR|no_rust_qspam_binary") {
+                    root.appendCombatLog("QSPAM-ERR", "⚠️ 未找到新版 Rust 二進制 albion-qspam，請執行: cd ~/.config/quickshell/rust/albion-qspam && cargo build --release && cp target/release/albion-qspam ../../");
+                    return;
+                }
+                root.appendCombatLog("QSPAM-OUT", s);
             }
         }
         stderr: SplitParser {
@@ -1020,10 +1250,12 @@ ShellRoot {
         if (k === "escape") k = "esc";
         if (k === "-") k = "minus";
         if (k === "=") k = "equal";
+        if (k === "super" || k === "super_l" || k === "lmeta" || k === "meta" || k === "meta_l" || k === "win" || k === "lwin" || k === "mod4") k = "lsuper";
+        if (k === "super_r" || k === "rmeta" || k === "meta_r" || k === "rwin") k = "rsuper";
         if (k === "mmiddle" || k === "middle") k = "mousemiddle";
         if (k === "mside" || k === "side") k = "mouse4";
         if (k === "mextra" || k === "extra") k = "mouse5";
-        if (!/^([a-z0-9]|f([1-9]|1[0-2])|capslock|grave|tab|space|enter|esc|minus|equal|lshift|rshift|lctrl|rctrl|lalt|ralt|pause|scrolllock|insert|up|down|left|right|mousemiddle|mouse4|mouse5)$/.test(k)) {
+        if (!/^([a-z0-9]|f([1-9]|1[0-2])|capslock|grave|tab|space|enter|esc|minus|equal|lshift|rshift|lctrl|rctrl|lalt|ralt|lsuper|rsuper|pause|scrolllock|insert|up|down|left|right|mousemiddle|mouse4|mouse5)$/.test(k)) {
             return "";
         }
         return k;
@@ -1088,130 +1320,26 @@ ShellRoot {
     function startPtmProcessNow() {
         var k = root.normalizePtmKey(root.ptmKey) || "v";
         var modeArg = root.ptmToggleMode ? "--toggle" : "--hold";
-        var modePy = root.ptmToggleMode ? "toggle" : "hold";
+        var modeLabel = root.ptmToggleMode ? "toggle" : "hold";
         root.ptmMuted = false;
-        var pyCode = [
-            "import sys, os, glob, fcntl, struct, selectors, subprocess, signal, threading, shutil, time",
-            "KEY_MAP = {",
-            " 'a':30,'b':48,'c':46,'d':32,'e':18,'f':33,'g':34,'h':35,'i':23,'j':36,'k':37,'l':38,'m':50,",
-            " 'n':49,'o':24,'p':25,'q':16,'r':19,'s':31,'t':20,'u':22,'v':47,'w':17,'x':45,'y':21,'z':44,",
-            " '1':2,'2':3,'3':4,'4':5,'5':6,'6':7,'7':8,'8':9,'9':10,'0':11,",
-            " 'f1':59,'f2':60,'f3':61,'f4':62,'f5':63,'f6':64,'f7':65,'f8':66,'f9':67,'f10':68,'f11':87,'f12':88,",
-            " 'capslock':58,'grave':41,'tab':15,'space':57,'enter':28,'esc':1,'minus':12,'equal':13,",
-            " 'lshift':42,'rshift':54,'lctrl':29,'rctrl':97,'lalt':56,'ralt':100,'pause':119,'scrolllock':70,'insert':110,",
-            " 'up':103,'down':108,'left':105,'right':106,'mousemiddle':0x112,'mouse4':0x113,'mouse5':0x114",
-            "}",
-            "tname = sys.argv[1] if len(sys.argv) > 1 else 'v'",
-            "toggle_mode = (len(sys.argv) > 2 and sys.argv[2] == 'toggle')",
-            "tcode = KEY_MAP.get(tname)",
-            "if tcode is None: print('ERR|unsupported_key:' + tname, flush=True); sys.exit(1)",
-            "HAS_WPCTL = shutil.which('wpctl') is not None",
-            "HAS_PACTL = shutil.which('pactl') is not None",
-            "HAS_PAMIXER = (not HAS_WPCTL and not HAS_PACTL and shutil.which('pamixer') is not None)",
-            "def get_pactl_sources():",
-            " if not HAS_PACTL: return []",
-            " try:",
-            "  out = subprocess.check_output(['pactl','list','short','sources'], text=True, stderr=subprocess.DEVNULL)",
-            "  return [ln.split()[0] for ln in out.splitlines() if len(ln.split()) >= 2 and not ln.split()[1].endswith('.monitor')]",
-            " except Exception: return []",
-            "state_lock = threading.Lock(); wake_ev = threading.Event(); desired = [False]; seq = [0]",
-            "pactl_srcs = get_pactl_sources(); last_ref = [time.monotonic()]",
-            "def run_q(args):",
-            " try: subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)",
-            " except Exception: pass",
-            "def apply_mute(m, my_seq):",
-            " v = '1' if m else '0'",
-            " if HAS_WPCTL: run_q(['wpctl','set-mute','@DEFAULT_AUDIO_SOURCE@',v])",
-            " if seq[0] != my_seq: return",
-            " if HAS_PACTL:",
-            "  run_q(['pactl','set-source-mute','@DEFAULT_SOURCE@',v])",
-            "  for s in pactl_srcs:",
-            "   if seq[0] != my_seq: return",
-            "   run_q(['pactl','set-source-mute',s,v])",
-            " elif HAS_PAMIXER: run_q(['pamixer','--default-source','-m' if m else '-u'])",
-            "def worker():",
-            " last_seq = 0",
-            " while True:",
-            "  wake_ev.wait(5.0); wake_ev.clear()",
-            "  while True:",
-            "   with state_lock:",
-            "    cur_seq = seq[0]; target = desired[0]",
-            "   if cur_seq == last_seq: break",
-            "   last_seq = cur_seq; apply_mute(target, cur_seq)",
-            "  if time.monotonic() - last_ref[0] >= 5.0:",
-            "   pactl_srcs[:] = get_pactl_sources(); last_ref[0] = time.monotonic()",
-            "def set_mute(m):",
-            " with state_lock: desired[0] = m; seq[0] += 1",
-            " print('STATE|' + ('MUTED' if m else 'LIVE'), flush=True)",
-            " wake_ev.set()",
-            "try: open('/tmp/albion_ptm_py.pid','w').write(str(os.getpid()))",
-            "except Exception: pass",
-            "threading.Thread(target=worker, daemon=True).start()",
-            "set_mute(False)",
-            "def on_exit(sig, frm):",
-            " try: os.remove('/tmp/albion_ptm_py.pid')",
-            " except Exception: pass",
-            " if HAS_WPCTL: run_q(['wpctl','set-mute','@DEFAULT_AUDIO_SOURCE@','0'])",
-            " if HAS_PACTL: run_q(['pactl','set-source-mute','@DEFAULT_SOURCE@','0'])",
-            " print('STATE|LIVE', flush=True); sys.exit(0)",
-            "signal.signal(signal.SIGTERM, on_exit); signal.signal(signal.SIGINT, on_exit)",
-            "sel = selectors.DefaultSelector(); opened = []",
-            "for p in sorted(glob.glob('/dev/input/event*')):",
-            " try:",
-            "  fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK)",
-            "  nb = bytearray(256)",
-            "  try: fcntl.ioctl(fd, 0x81004506, nb, True); nm = nb.split(b'\\x00',1)[0].decode('utf-8','ignore').lower()",
-            "  except Exception: nm = ''",
-            "  if any(x in nm for x in ('ydotool','hl-virtual-keyboard','albion-qspam','albion-clicker')): os.close(fd); continue",
-            "  b0 = bytearray(8); fcntl.ioctl(fd, 0x80084520, b0, True)",
-            "  if not (b0[0] & 0x02): os.close(fd); continue",
-            "  b1 = bytearray(96); fcntl.ioctl(fd, 0x80604521, b1, True)",
-            "  if (b1[tcode // 8] >> (tcode % 8)) & 1: sel.register(fd, selectors.EVENT_READ); opened.append(fd)",
-            "  else: os.close(fd)",
-            " except Exception: pass",
-            "if not opened: print('ERR|no_evdev_device_for:' + tname, flush=True); sys.exit(1)",
-            "print(f'READY|{tname}|py_evdev|mode={\"toggle\" if toggle_mode else \"hold\"}|devs={len(opened)}', flush=True)",
-            "EV_FMT = '@llHHi'; EV_SZ = struct.calcsize(EV_FMT); held = set(); toggled_muted = [False]",
-            "while True:",
-            " for key, _ in sel.select():",
-            "  try: data = os.read(key.fd, EV_SZ * 16)",
-            "  except BlockingIOError: continue",
-            "  except OSError:",
-            "   sel.unregister(key.fd)",
-            "   if key.fd in held:",
-            "    held.discard(key.fd)",
-            "    if not held and not toggle_mode: set_mute(False)",
-            "   continue",
-            "  for off in range(0, len(data) - EV_SZ + 1, EV_SZ):",
-            "   _, _, typ, code, val = struct.unpack_from(EV_FMT, data, off)",
-            "   if typ == 1 and code == tcode:",
-            "    if val == 1 and key.fd not in held:",
-            "     held.add(key.fd)",
-            "     if len(held) == 1:",
-            "      if toggle_mode:",
-            "       toggled_muted[0] = not toggled_muted[0]",
-            "       set_mute(toggled_muted[0])",
-            "      else:",
-            "       set_mute(True)",
-            "    elif val == 0 and key.fd in held:",
-            "     held.discard(key.fd)",
-            "     if not held and not toggle_mode: set_mute(False)"
-        ].join("\n");
 
         ptmRunner.command = [
             "sh", "-c",
+            "export PATH=\"$PATH:/run/current-system/sw/bin:/etc/profiles/per-user/$USER/bin:$HOME/.nix-profile/bin\"; " +
             "pkill -x albion-ptm 2>/dev/null || true; " +
-            "if [ -f /tmp/albion_ptm_py.pid ]; then kill \"$(cat /tmp/albion_ptm_py.pid 2>/dev/null)\" 2>/dev/null || true; rm -f /tmp/albion_ptm_py.pid; fi; " +
-            "BIN=" + JSON.stringify(root.ptmBinPath) + "; " +
-            "[ -x \"$BIN\" ] || BIN=\"$HOME/.config/quickshell/albion-ptm\"; " +
-            "if [ -e \"$BIN\" ]; then " +
-            "  [ -x \"$BIN\" ] || chmod +x \"$BIN\" 2>/dev/null || true; " +
-            "  if [ -x \"$BIN\" ]; then exec \"$BIN\" --key \"$1\" \"$3\" 2>&1; fi; " +
-            "fi; " +
-            "exec python3 -u -c \"$2\" \"$1\" \"$4\" 2>&1",
-            "_", k, pyCode, modeArg, modePy
+            "BIN=''; " +
+            "for cand in " + JSON.stringify(root.ptmRustBinPath) + " \"$HOME/.config/quickshell/rust/albion-ptm/target/release/albion-ptm\" " + JSON.stringify(root.ptmBinPath) + " \"$HOME/.config/quickshell/albion-ptm\"; do " +
+            "  if [ -e \"$cand\" ]; then " +
+            "    [ -x \"$cand\" ] || chmod +x \"$cand\" 2>/dev/null || true; " +
+            "    if [ -x \"$cand\" ]; then BIN=\"$cand\"; break; fi; " +
+            "  fi; " +
+            "done; " +
+            "if [ -n \"$BIN\" ]; then exec \"$BIN\" --key \"$1\" \"$2\" 2>&1; fi; " +
+            "echo 'ERR|no_rust_ptm_binary'; " +
+            "exit 127",
+            "_", k, modeArg
         ];
-        root.appendCombatLog("PTM", "啟動 Push-to-Mute (key=" + k + ", mode=" + modePy + ")");
+        root.appendCombatLog("PTM", "啟動 Rust Push-to-Mute (key=" + k + ", mode=" + modeLabel + ")");
         ptmRunner.running = true;
     }
 
@@ -1247,7 +1375,7 @@ ShellRoot {
 
     Process {
         id: ptmStopOnlyProc
-        command: ["sh", "-c", "pkill -x albion-ptm 2>/dev/null || true; if [ -f /tmp/albion_ptm_py.pid ]; then kill \"$(cat /tmp/albion_ptm_py.pid 2>/dev/null)\" 2>/dev/null || true; rm -f /tmp/albion_ptm_py.pid; fi"]
+        command: ["sh", "-c", "pkill -x albion-ptm 2>/dev/null || true"]
     }
 
     Process {
@@ -1277,7 +1405,7 @@ ShellRoot {
 
     Process {
         id: ptmKillProc
-        command: ["sh", "-c", "pkill -x albion-ptm 2>/dev/null || true; if [ -f /tmp/albion_ptm_py.pid ]; then kill \"$(cat /tmp/albion_ptm_py.pid 2>/dev/null)\" 2>/dev/null || true; rm -f /tmp/albion_ptm_py.pid; fi; " + root.ptmMuteShellCmd(false)]
+        command: ["sh", "-c", "pkill -x albion-ptm 2>/dev/null || true; " + root.ptmMuteShellCmd(false)]
     }
 
     Process {
@@ -1309,6 +1437,9 @@ ShellRoot {
                     root.ptmLastError = "";
                     root.ptmBackendInfo = s;
                     root.appendCombatLog("PTM", "就緒: " + s);
+                } else if (s === "ERR|no_rust_ptm_binary") {
+                    root.ptmLastError = "未編譯 albion-ptm (請在 rust/albion-ptm 執行 cargo build --release)";
+                    root.appendCombatLog("PTM-ERR", "⚠️ 未找到 Rust 二進制 albion-ptm，請執行: cd ~/.config/quickshell/rust/albion-ptm && cargo build --release && cp target/release/albion-ptm ../../");
                 } else if (s.indexOf("ERR|") === 0) {
                     root.ptmLastError = s;
                     root.appendCombatLog("PTM-ERR", s);
@@ -1373,66 +1504,19 @@ ShellRoot {
         id: clickRecorderProc
         running: root.clickRecordEnabled
         command: [
-            "python3", "-u", "-c",
-            "import os, glob, fcntl, struct, selectors, subprocess, json\n" +
-            "EVIOCGNAME = 0x81004506\n" +
-            "EVIOCGBIT0 = 0x80084520\n" +
-            "EVIOCGBIT1 = 0x80604521\n" +
-            "BTN_MAP = {0x110: '0xC0', 0x111: '0xC1', 0x112: '0xC2'}\n" +
-            "sel = selectors.DefaultSelector()\n" +
-            "opened = []\n" +
-            "for p in sorted(glob.glob('/dev/input/event*')):\n" +
-            "    try:\n" +
-            "        fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK)\n" +
-            "        name_b = bytearray(256)\n" +
-            "        try:\n" +
-            "            fcntl.ioctl(fd, EVIOCGNAME, name_b, True)\n" +
-            "            nm = name_b.split(b'\\x00', 1)[0].decode('utf-8', 'ignore').lower()\n" +
-            "        except Exception:\n" +
-            "            nm = ''\n" +
-            "        if any(k in nm for k in ('ydotool', 'albion', 'uinput')):\n" +
-            "            os.close(fd); continue\n" +
-            "        b0 = bytearray(8)\n" +
-            "        fcntl.ioctl(fd, EVIOCGBIT0, b0, True)\n" +
-            "        if not (b0[0] & 0x02):\n" +
-            "            os.close(fd); continue\n" +
-            "        b1 = bytearray(96)\n" +
-            "        fcntl.ioctl(fd, EVIOCGBIT1, b1, True)\n" +
-            "        if (b1[34] & 0x01):\n" +
-            "            sel.register(fd, selectors.EVENT_READ)\n" +
-            "            opened.append(fd)\n" +
-            "        else:\n" +
-            "            os.close(fd)\n" +
-            "    except Exception:\n" +
-            "        pass\n" +
-            "if not opened:\n" +
-            "    print('ERR|no_evdev_permission', flush=True)\n" +
-            "else:\n" +
-            "    EV_FMT = '@llHHi'\n" +
-            "    EV_SZ = struct.calcsize(EV_FMT)\n" +
-            "    while True:\n" +
-            "        for key, _ in sel.select():\n" +
-            "            try:\n" +
-            "                data = os.read(key.fd, EV_SZ * 16)\n" +
-            "            except BlockingIOError:\n" +
-            "                continue\n" +
-            "            for off in range(0, len(data) - EV_SZ + 1, EV_SZ):\n" +
-            "                _, _, typ, code, val = struct.unpack_from(EV_FMT, data, off)\n" +
-            "                if typ == 1 and val == 1 and code in BTN_MAP:\n" +
-            "                    try:\n" +
-            "                        pos = subprocess.check_output(['hyprctl', 'cursorpos'], text=True).strip().split(',')\n" +
-            "                        px = int(pos[0].strip()); py = int(pos[1].strip())\n" +
-            "                    except Exception:\n" +
-            "                        px, py = 0, 0\n" +
-            "                    cls, title, addr = 'Desktop', '', '0x0'\n" +
-            "                    try:\n" +
-            "                        w = json.loads(subprocess.check_output(['hyprctl', 'activewindow', '-j'], text=True))\n" +
-            "                        cls = w.get('class') or 'Desktop'\n" +
-            "                        title = (w.get('title') or '').replace('|', ' ')[:48]\n" +
-            "                        addr = w.get('address') or '0x0'\n" +
-            "                    except Exception:\n" +
-            "                        pass\n" +
-            "                    print(f'{px}|{py}|{BTN_MAP[code]}|{cls}|{title}|{addr}', flush=True)\n"
+            "sh", "-c",
+            "export PATH=\"$PATH:/run/current-system/sw/bin:/etc/profiles/per-user/$USER/bin:$HOME/.nix-profile/bin\"; " +
+            "pkill -x albion-recorder 2>/dev/null || true; " +
+            "BIN=''; " +
+            "for cand in " + JSON.stringify(root.recorderRustBinPath) + " \"$HOME/.config/quickshell/rust/albion-recorder/target/release/albion-recorder\" " + JSON.stringify(root.recorderBinPath) + " \"$HOME/.config/quickshell/albion-recorder\"; do " +
+            "  if [ -e \"$cand\" ]; then " +
+            "    [ -x \"$cand\" ] || chmod +x \"$cand\" 2>/dev/null || true; " +
+            "    if [ -x \"$cand\" ]; then BIN=\"$cand\"; break; fi; " +
+            "  fi; " +
+            "done; " +
+            "if [ -n \"$BIN\" ]; then exec \"$BIN\" 2>&1; fi; " +
+            "echo 'ERR|no_rust_recorder_binary'; " +
+            "exit 127"
         ]
         stdout: SplitParser {
             onRead: function(line) {
@@ -1440,7 +1524,11 @@ ShellRoot {
                 if (!s) return;
                 var parts = s.split("|");
                 if (parts[0] === "ERR") {
-                    root.appendCombatLog("RECORDER-ERR", "無法讀取 /dev/input/event*，請改用「🎯 全屏取點」或確認用戶在 input 組");
+                    if (parts[1] === "no_rust_recorder_binary") {
+                        root.appendCombatLog("RECORDER-ERR", "⚠️ 未找到 Rust 二進制 albion-recorder，請執行: cd ~/.config/quickshell/rust/albion-recorder && cargo build --release && cp target/release/albion-recorder ../../");
+                    } else {
+                        root.appendCombatLog("RECORDER-ERR", "無法讀取 /dev/input/event*，請改用「🎯 全屏取點」或確認用戶在 input 組");
+                    }
                     root.clickRecordEnabled = false;
                     return;
                 }
@@ -1502,6 +1590,217 @@ ShellRoot {
         }
     }
 
+    function playAlarmSound() {
+        var f = String(root.alarmSoundFile || "").trim();
+        if (f.indexOf("file://") === 0) {
+            try { f = decodeURIComponent(f.slice(7)); } catch(e) { f = f.slice(7); }
+        }
+        if (f === "") {
+            soundPlayer.play(theme.soundAlarm);
+            return;
+        }
+        alarmAudioProc.command = [
+            "sh", "-c",
+            "export PATH=\"$PATH:/run/current-system/sw/bin:/etc/profiles/per-user/$USER/bin:$HOME/.nix-profile/bin\"; " +
+            "F=" + JSON.stringify(f) + "; " +
+            "case \"$F\" in \"~/\"*) F=\"$HOME/${F#~/}\" ;; esac; " +
+            "if [ -f \"$F\" ]; then " +
+            "  if command -v mpv >/dev/null 2>&1; then exec mpv --no-video --really-quiet \"$F\"; " +
+            "  elif command -v ffplay >/dev/null 2>&1; then exec ffplay -nodisp -autoexit -loglevel quiet \"$F\"; " +
+            "  elif command -v pw-play >/dev/null 2>&1; then exec pw-play \"$F\"; " +
+            "  elif command -v paplay >/dev/null 2>&1; then exec paplay \"$F\"; " +
+            "  else exec canberra-gtk-play -f \"$F\" -V " + JSON.stringify(theme.soundVolume) + "; fi; " +
+            "else " +
+            "  exec canberra-gtk-play -i " + JSON.stringify(theme.soundAlarm) + " -V " + JSON.stringify(theme.soundVolume) + "; " +
+            "fi"
+        ];
+        alarmAudioProc.running = false;
+        alarmAudioProc.running = true;
+    }
+
+    function stopAlarmSound() {
+        alarmAudioProc.running = false;
+    }
+
+    function openAlarmFileBrowser(startDir) {
+        root.alarmBrowserOpen = true;
+        browseAlarmDir(startDir !== undefined ? startDir : root.alarmBrowserDir);
+    }
+
+    function closeAlarmFileBrowser() {
+        root.alarmBrowserOpen = false;
+    }
+
+    function browseAlarmDir(dirPath) {
+        var target = String(dirPath || "").trim();
+        var saved = String(root.alarmSoundFile || "").trim();
+        if (saved.indexOf("file://") === 0) {
+            try { saved = decodeURIComponent(saved.slice(7)); } catch(e) { saved = saved.slice(7); }
+        }
+        var showAllArg = root.alarmBrowserShowAll ? "1" : "0";
+        var shScript = [
+            "REQ=\"$1\"; SAVED=\"$2\"; SHOW_ALL=\"$3\"",
+            "case \"$REQ\" in \"~\") REQ=\"$HOME\" ;; \"~/\"*) REQ=\"$HOME/${REQ#~/}\" ;; esac",
+            "case \"$SAVED\" in \"~\") SAVED=\"$HOME\" ;; \"~/\"*) SAVED=\"$HOME/${SAVED#~/}\" ;; esac",
+            "D=\"$REQ\"",
+            "if [ -z \"$D\" ] || [ ! -d \"$D\" ]; then",
+            "  SDIR=\"\"",
+            "  case \"$SAVED\" in */*) SDIR=\"${SAVED%/*}\"; [ -z \"$SDIR\" ] && SDIR=\"/\" ;; esac",
+            "  if [ -n \"$SDIR\" ] && [ -d \"$SDIR\" ]; then D=\"$SDIR\"",
+            "  elif [ -d \"$HOME/Music\" ]; then D=\"$HOME/Music\"",
+            "  elif [ -d \"$HOME/音樂\" ]; then D=\"$HOME/音樂\"",
+            "  elif [ -d \"$HOME/Downloads\" ]; then D=\"$HOME/Downloads\"",
+            "  elif [ -d \"$HOME/下載\" ]; then D=\"$HOME/下載\"",
+            "  else D=\"$HOME\"; fi",
+            "fi",
+            "D=$(CDPATH= cd -- \"$D\" 2>/dev/null && pwd -P || printf '%s' \"$HOME\")",
+            "if [ \"$D\" = \"/\" ]; then PARENT=\"/\"; PREFIX=\"\"; else PARENT=\"${D%/*}\"; [ -z \"$PARENT\" ] && PARENT=\"/\"; PREFIX=\"$D\"; fi",
+            "MUSIC=\"$HOME\"; if [ -d \"$HOME/Music\" ]; then MUSIC=\"$HOME/Music\"; elif [ -d \"$HOME/音樂\" ]; then MUSIC=\"$HOME/音樂\"; fi",
+            "DL=\"$HOME\"; if [ -d \"$HOME/Downloads\" ]; then DL=\"$HOME/Downloads\"; elif [ -d \"$HOME/下載\" ]; then DL=\"$HOME/下載\"; fi",
+            "printf 'DIR\\t%s\\n' \"$D\"",
+            "printf 'PARENT\\t%s\\n' \"$PARENT\"",
+            "printf 'HOME\\t%s\\n' \"$HOME\"",
+            "printf 'MUSIC\\t%s\\n' \"$MUSIC\"",
+            "printf 'DOWNLOADS\\t%s\\n' \"$DL\"",
+            "CNT=0",
+            "for p in \"$PREFIX\"/*; do",
+            "  [ -e \"$p\" ] || continue",
+            "  [ -d \"$p\" ] || continue",
+            "  nm=\"${p##*/}\"",
+            "  printf 'D\\t%s\\t%s\\n' \"$nm\" \"$p\"",
+            "  CNT=$((CNT + 1))",
+            "  [ $CNT -ge 200 ] && break",
+            "done",
+            "for p in \"$PREFIX\"/*; do",
+            "  [ $CNT -ge 240 ] && break",
+            "  [ -e \"$p\" ] || continue",
+            "  [ -f \"$p\" ] || continue",
+            "  nm=\"${p##*/}\"",
+            "  if [ \"$SHOW_ALL\" = \"1\" ]; then",
+            "    printf 'F\\t%s\\t%s\\n' \"$nm\" \"$p\"",
+            "    CNT=$((CNT + 1))",
+            "  else",
+            "    case \"$nm\" in",
+            "      *.[mM][pP]3|*.[wW][aA][vV]|*.[oO][gG][gG]|*.[fF][lL][aA][cC]|*.[mM]4[aA]|*.[oO][pP][uU][sS]|*.[aA][aA][cC]|*.[wW][mM][aA]|*.[wW][eE][bB][mM])",
+            "        printf 'F\\t%s\\t%s\\n' \"$nm\" \"$p\"",
+            "        CNT=$((CNT + 1))",
+            "        ;;",
+            "    esac",
+            "  fi",
+            "done"
+        ].join("\n");
+        root.alarmBrowserLoading = true;
+        alarmDirListProc.command = ["sh", "-c", shScript, "_", target, saved, showAllArg];
+        alarmDirListProc.running = false;
+        alarmDirListProc.running = true;
+    }
+
+    function pickAlarmSoundFile() {
+        if (root.alarmBrowserOpen) {
+            root.closeAlarmFileBrowser();
+            return;
+        }
+        if (alarmPickerProc.running) return;
+        root.alarmPickerGotFile = false;
+        root.alarmPickerFallbackSent = false;
+        root.alarmPickerStartedAt = Date.now();
+        root.alarmPickerRestoreInspect = false;
+        alarmPickerProc.running = true;
+    }
+
+    Process {
+        id: alarmAudioProc
+    }
+
+    Process {
+        id: alarmDirListProc
+        stdout: StdioCollector {
+            onStreamFinished: {
+                root.alarmBrowserLoading = false;
+                var lines = String(text || "").split("\n");
+                var entries = [];
+                for (var i = 0; i < lines.length; i++) {
+                    var ln = lines[i];
+                    if (!ln) continue;
+                    var parts = ln.split("\t");
+                    var tag = parts[0];
+                    if (tag === "DIR" && parts.length >= 2) root.alarmBrowserDir = parts[1];
+                    else if (tag === "PARENT" && parts.length >= 2) root.alarmBrowserParent = parts[1];
+                    else if (tag === "HOME" && parts.length >= 2) root.alarmBrowserHome = parts[1];
+                    else if (tag === "MUSIC" && parts.length >= 2) root.alarmBrowserMusic = parts[1];
+                    else if (tag === "DOWNLOADS" && parts.length >= 2) root.alarmBrowserDownloads = parts[1];
+                    else if (tag === "D" && parts.length >= 3) {
+                        entries.push({ "name": parts[1], "path": parts.slice(2).join("\t"), "isDir": true });
+                    } else if (tag === "F" && parts.length >= 3) {
+                        entries.push({ "name": parts[1], "path": parts.slice(2).join("\t"), "isDir": false });
+                    }
+                }
+                root.alarmBrowserEntries = entries;
+            }
+        }
+        stderr: SplitParser {
+            onRead: function(line) {
+                var s = String(line).trim();
+                if (s !== "") root.appendCombatLog("ALARM-ERR", s);
+            }
+        }
+    }
+
+    Process {
+        id: alarmPickerProc
+        command: [
+            "sh", "-c",
+            "export PATH=\"$PATH:/run/current-system/sw/bin:/etc/profiles/per-user/$USER/bin:$HOME/.nix-profile/bin\"; " +
+            "START_DIR=\"$HOME\"; [ -d \"$HOME/Music\" ] && START_DIR=\"$HOME/Music\"; " +
+            "RUN_TOOL=''; " +
+            "if command -v zenity >/dev/null 2>&1; then RUN_TOOL='zenity'; " +
+            "elif command -v kdialog >/dev/null 2>&1; then RUN_TOOL='kdialog'; " +
+            "elif command -v yad >/dev/null 2>&1; then RUN_TOOL='yad'; " +
+            "elif command -v qarma >/dev/null 2>&1; then RUN_TOOL='qarma'; fi; " +
+            "if [ -z \"$RUN_TOOL\" ]; then echo '__NO_GUI_PICKER__'; exit 0; fi; " +
+            "echo '__PICKER_GUI__'; " +
+            "RES=''; EC=0; " +
+            "case \"$RUN_TOOL\" in " +
+            "  zenity) RES=$(zenity --file-selection --filename=\"$START_DIR/\" --title='選擇自定義鬧鐘音頻文件' --file-filter='音頻文件 | *.mp3 *.wav *.ogg *.flac *.m4a *.opus *.aac' --file-filter='所有文件 | *' 2>/dev/null); EC=$? ;; " +
+            "  kdialog) RES=$(kdialog --getopenfilename \"$START_DIR\" 'Audio (*.mp3 *.wav *.ogg *.flac *.m4a *.opus *.aac)' 2>/dev/null); EC=$? ;; " +
+            "  yad) RES=$(yad --file --filename=\"$START_DIR/\" --title='選擇自定義鬧鐘音頻文件' 2>/dev/null); EC=$? ;; " +
+            "  qarma) RES=$(qarma --file-selection --title='選擇自定義鬧鐘音頻文件' 2>/dev/null); EC=$? ;; " +
+            "esac; " +
+            "if [ -n \"$RES\" ]; then printf '__PICKED__:%s\\n' \"$RES\"; " +
+            "elif [ $EC -ne 0 ] && [ $EC -ne 1 ]; then echo '__NO_GUI_PICKER__'; fi"
+        ]
+        stdout: SplitParser {
+            onRead: function(line) {
+                var s = String(line).trim();
+                if (s === "__PICKER_GUI__") {
+                    if (root.inspectMode) {
+                        root.alarmPickerRestoreInspect = true;
+                        root.inspectMode = false;
+                    }
+                } else if (s === "__NO_GUI_PICKER__") {
+                    root.alarmPickerFallbackSent = true;
+                    root.openAlarmFileBrowser();
+                } else if (s.indexOf("__PICKED__:") === 0) {
+                    var picked = s.slice(11).trim();
+                    if (picked !== "") {
+                        root.alarmPickerGotFile = true;
+                        root.alarmSoundFile = picked;
+                    }
+                }
+            }
+        }
+        onExited: function(code, status) {
+            var elapsed = Date.now() - root.alarmPickerStartedAt;
+            if (root.alarmPickerRestoreInspect) {
+                root.inspectMode = true;
+                root.alarmPickerRestoreInspect = false;
+            }
+            if (!root.alarmPickerGotFile && !root.alarmPickerFallbackSent && elapsed < 350) {
+                root.openAlarmFileBrowser();
+            }
+        }
+    }
+
     Process {
         id: volReader
         command: ["sh", "-c", "wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null || pamixer --get-volume 2>/dev/null || echo 'Volume: 0.50'"]
@@ -1520,21 +1819,466 @@ ShellRoot {
         }
     }
 
+    function makeAudioDesc(nm, baseDesc, props, isHw) {
+        var base = String(baseDesc || (props && (props["node.description"] || props["device.product.name"])) || nm || "");
+        var nick = props && props["node.nick"] ? String(props["node.nick"]).trim() : "";
+        var card = props && props["alsa.card_name"] ? String(props["alsa.card_name"]).trim() : "";
+        var nmLow = String(nm || "").toLowerCase();
+        if (nick && base.toLowerCase().indexOf(nick.toLowerCase()) === -1 && nick.length >= 3) {
+            if (isHw && (nmLow.indexOf("hdmi") !== -1 || nick.toLowerCase().indexOf("monitor") !== -1 || nick.toLowerCase().indexOf("dell") !== -1)) {
+                return nick + " · " + base;
+            }
+        }
+        if (isHw && card && base.toLowerCase().indexOf(card.toLowerCase()) === -1) {
+            return card + " · " + base;
+        }
+        return base;
+    }
+
+    function isAudioHardware(nm, props) {
+        var fact = props && props["factory.name"] ? String(props["factory.name"]).toLowerCase() : "";
+        var api = props && props["device.api"] ? String(props["device.api"]).toLowerCase() : "";
+        var nv = props && props["node.virtual"] ? String(props["node.virtual"]).toLowerCase() : "";
+        var hasHwPrefix = nm.indexOf("alsa_output.") === 0 || nm.indexOf("alsa_input.") === 0 || nm.indexOf("bluez_output.") === 0 || nm.indexOf("bluez_input.") === 0;
+        var hasHwProp = (props && props["alsa.card"] !== undefined) || api.indexOf("bluez") !== -1;
+        return (hasHwPrefix || hasHwProp) && nv !== "true" && fact.indexOf("null-audio-sink") === -1 && fact.indexOf("loopback") === -1 && fact.indexOf("filter") === -1;
+    }
+
+    function sortAudioDevices(list) {
+        list.sort(function(a, b) {
+            var ka = a.kind === "sink" ? 0 : 1;
+            var kb = b.kind === "sink" ? 0 : 1;
+            if (ka !== kb) return ka - kb;
+            var da = a.isDefault ? 0 : 1;
+            var db = b.isDefault ? 0 : 1;
+            if (da !== db) return da - db;
+            var va = a.isVirtual ? 1 : 0;
+            var vb = b.isVirtual ? 1 : 0;
+            if (va !== vb) return va - vb;
+            return String(a.desc || "").toLowerCase().localeCompare(String(b.desc || "").toLowerCase());
+        });
+        return list;
+    }
+
     Process {
+        id: audioProbeProc
+        running: true
+        command: [
+            "sh", "-c",
+            "export PATH=\"$PATH:/run/current-system/sw/bin:/etc/profiles/per-user/$USER/bin:$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin\"; " +
+            "export LC_ALL=C; " +
+            "if command -v pw-dump >/dev/null 2>&1; then " +
+            "  echo '__MODE_PW_DUMP__'; " +
+            "  pw-dump 2>/dev/null; " +
+            "elif command -v wpctl >/dev/null 2>&1; then " +
+            "  echo '__MODE_WPCTL__'; " +
+            "  ST=$(wpctl status 2>/dev/null); " +
+            "  printf '%s\\n' \"$ST\"; " +
+            "  echo '__WPCTL_INSPECT__'; " +
+            "  for id in $(printf '%s\\n' \"$ST\" | awk '/^Audio/{a=1;next} /^(Video|Settings)/{a=0} a && /(Sinks|Sources|Filters):/{f=1;next} a && /(Streams|Devices|Endpoints):/{f=0} a && f && /[0-9]+\\./{line=$0; sub(/^[^0-9]*/, \"\", line); sub(/\\..*$/, \"\", line); if (line ~ /^[0-9]+$/) print line}'); do " +
+            "    echo \"__NODE__:$id\"; " +
+            "    echo \"__VOL__:$(wpctl get-volume \"$id\" 2>/dev/null)\"; " +
+            "    wpctl inspect \"$id\" 2>/dev/null; " +
+            "  done; " +
+            "elif command -v pactl >/dev/null 2>&1; then " +
+            "  echo '__MODE_PACTL__'; " +
+            "  echo \"__DEF__:$(pactl get-default-sink 2>/dev/null)\"; " +
+            "  pactl list sinks 2>/dev/null; " +
+            "  echo '__PACTL_SOURCES__'; " +
+            "  pactl list sources 2>/dev/null; " +
+            "else " +
+            "  echo '__MODE_NONE__'; " +
+            "fi"
+        ]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                var raw = text.trim();
+                if (!raw) {
+                    root.audioProbeStatus = "探針無輸出";
+                    return;
+                }
+                var devs = [];
+                var defSink = "";
+                var defVol = null;
+                var defMuted = null;
+
+                if (raw.indexOf("__MODE_PW_DUMP__") === 0) {
+                    var jsonBody = raw.slice("__MODE_PW_DUMP__".length).trim();
+                    try {
+                        var objs = JSON.parse(jsonBody);
+                        if (Array.isArray(objs)) {
+                            for (var m = 0; m < objs.length; m++) {
+                                var mo = objs[m];
+                                if (mo && mo.type === "PipeWire:Interface:Metadata" && Array.isArray(mo.metadata)) {
+                                    for (var j = 0; j < mo.metadata.length; j++) {
+                                        var md = mo.metadata[j];
+                                        if (md && (md.key === "default.audio.sink" || md.key === "default.configured.audio.sink") && !defSink) {
+                                            var mv = md.value;
+                                            if (typeof mv === "string") {
+                                                try { mv = JSON.parse(mv); } catch(e1) {}
+                                            }
+                                            if (mv && mv.name) defSink = String(mv.name);
+                                        }
+                                    }
+                                }
+                            }
+                            for (var i = 0; i < objs.length; i++) {
+                                var obj = objs[i];
+                                if (!obj || obj.type !== "PipeWire:Interface:Node") continue;
+                                var info = obj.info || {};
+                                var props = info.props || {};
+                                var mclass = String(props["media.class"] || "");
+                                if (mclass.indexOf("Audio/Sink") !== 0 && mclass.indexOf("Audio/Source") !== 0 && mclass !== "Audio/Duplex") continue;
+                                var nm = String(props["node.name"] || "");
+                                if (!nm) continue;
+                                if (nm.slice(-8) === ".monitor" || props["device.class"] === "monitor") continue;
+                                var kind = mclass.indexOf("Audio/Source") === 0 ? "source" : "sink";
+                                var pwId = parseInt(obj.id, 10) || 0;
+                                var vol = null;
+                                var muted = false;
+                                var pList = (info.params && Array.isArray(info.params.Props)) ? info.params.Props : [];
+                                for (var pi = 0; pi < pList.length; pi++) {
+                                    var pr = pList[pi];
+                                    if (!pr || typeof pr !== "object") continue;
+                                    if (pr.mute !== undefined) muted = !!pr.mute;
+                                    if (Array.isArray(pr.channelVolumes) && pr.channelVolumes.length > 0) {
+                                        var sumCv = 0;
+                                        for (var ci = 0; ci < pr.channelVolumes.length; ci++) {
+                                            sumCv += Math.max(0, Number(pr.channelVolumes[ci]) || 0);
+                                        }
+                                        var avgCv = sumCv / pr.channelVolumes.length;
+                                        vol = Math.max(0, Math.min(100, Math.round(Math.pow(avgCv, 1.0 / 3.0) * 100.0)));
+                                    } else if (typeof pr.volume === "number" && vol === null) {
+                                        vol = Math.max(0, Math.min(100, Math.round(Math.pow(Math.max(0, pr.volume), 1.0 / 3.0) * 100.0)));
+                                    }
+                                }
+                                if (vol === null) vol = 100;
+                                var isHw = root.isAudioHardware(nm, props);
+                                var isDef = (kind === "sink" && nm === defSink);
+                                if (isDef) { defVol = vol; defMuted = muted; }
+                                devs.push({
+                                    "id": kind === "sink" ? nm : ("source:" + nm),
+                                    "pwId": pwId,
+                                    "kind": kind,
+                                    "name": nm,
+                                    "desc": root.makeAudioDesc(nm, props["node.description"], props, isHw),
+                                    "vol": vol,
+                                    "muted": muted,
+                                    "isVirtual": !isHw,
+                                    "isDefault": isDef,
+                                    "state": String(info.state || "")
+                                });
+                            }
+                        }
+                        root.audioProbeStatus = devs.length > 0 ? ("pw-dump:" + devs.length) : "pw-dump:0 設備";
+                    } catch(e) {
+                        root.audioProbeStatus = "pw-dump 解析失敗";
+                    }
+                } else if (raw.indexOf("__MODE_WPCTL__") === 0) {
+                    var parts = raw.split("__WPCTL_INSPECT__");
+                    var stTxt = parts[0] || "";
+                    var inspTxt = parts[1] || "";
+                    var statusMap = {};
+                    var inAudio = false;
+                    var sec = "";
+                    var stLines = stTxt.split("\n");
+                    for (var si = 0; si < stLines.length; si++) {
+                        var cl = stLines[si].replace(/[│├└─]/g, " ").trim();
+                        if (cl === "Audio") { inAudio = true; sec = ""; continue; }
+                        if (cl === "Video" || cl === "Settings") { inAudio = false; sec = ""; continue; }
+                        if (!inAudio) continue;
+                        if (cl.indexOf("Sinks:") === 0) { sec = "sink"; continue; }
+                        if (cl.indexOf("Sources:") === 0) { sec = "source"; continue; }
+                        if (cl.indexOf("Filters:") === 0) { sec = "filter"; continue; }
+                        if (cl.indexOf("Streams:") === 0 || cl.indexOf("Devices:") === 0 || cl.indexOf("Endpoints:") === 0) { sec = ""; continue; }
+                        if (sec !== "sink" && sec !== "source" && sec !== "filter") continue;
+                        var wm = cl.match(/^(\*?)\s*(\d+)\.\s+(.+)$/);
+                        if (!wm) continue;
+                        var wId = parseInt(wm[2], 10);
+                        var tail = wm[3].trim();
+                        var vm = tail.match(/\[vol:\s*([0-9.]+)(\s+MUTED)?\]/);
+                        var cleanDesc = tail.replace(/\s*\[(?:vol:|Audio\/)[^\]]*\]\s*$/, "").trim();
+                        statusMap[wId] = {
+                            "sec": sec,
+                            "isDef": wm[1] === "*",
+                            "desc": cleanDesc,
+                            "vol": vm ? Math.max(0, Math.min(100, Math.round(parseFloat(vm[1]) * 100))) : null,
+                            "muted": !!(vm && vm[2])
+                        };
+                    }
+                    var nodeChunks = inspTxt.split("__NODE__:");
+                    for (var ni = 1; ni < nodeChunks.length; ni++) {
+                        var chunkLines = nodeChunks[ni].split("\n");
+                        var nId = parseInt(chunkLines[0], 10) || 0;
+                        if (!nId) continue;
+                        var stInfo = statusMap[nId] || { "sec": "sink", "isDef": false, "desc": "", "vol": null, "muted": false };
+                        var nProps = {};
+                        var nVol = stInfo.vol;
+                        var nMuted = stInfo.muted;
+                        for (var li = 1; li < chunkLines.length; li++) {
+                            var ln = chunkLines[li];
+                            if (ln.indexOf("__VOL__:") === 0) {
+                                var vStr = ln.slice(8);
+                                if (vStr.indexOf("MUTED") !== -1) nMuted = true;
+                                var gm = vStr.match(/([0-9]+(\.[0-9]+)?)/);
+                                if (gm && nVol === null) nVol = Math.max(0, Math.min(100, Math.round(parseFloat(gm[1]) * 100)));
+                                continue;
+                            }
+                            var pm = ln.match(/^\s*\*?\s*([a-zA-Z0-9._-]+)\s*=\s*"?(.*?)"?\s*$/);
+                            if (pm) nProps[pm[1]] = pm[2];
+                        }
+                        var mc = String(nProps["media.class"] || "");
+                        var nKind = stInfo.sec;
+                        if (nKind === "filter") {
+                            if (mc.indexOf("Audio/Source") === 0) nKind = "source";
+                            else if (mc.indexOf("Audio/Sink") === 0 || mc === "Audio/Duplex") nKind = "sink";
+                            else continue;
+                        }
+                        var nName = String(nProps["node.name"] || ("pw_" + nId));
+                        if (nKind === "source" && (nName.slice(-8) === ".monitor" || nProps["device.class"] === "monitor")) continue;
+                        if (nVol === null) nVol = 100;
+                        var nHw = root.isAudioHardware(nName, nProps);
+                        if (stInfo.isDef && nKind === "sink") {
+                            defSink = nName; defVol = nVol; defMuted = nMuted;
+                        }
+                        devs.push({
+                            "id": nKind === "sink" ? nName : ("source:" + nName),
+                            "pwId": nId,
+                            "kind": nKind,
+                            "name": nName,
+                            "desc": root.makeAudioDesc(nName, stInfo.desc || nProps["node.description"], nProps, nHw),
+                            "vol": nVol,
+                            "muted": nMuted,
+                            "isVirtual": !nHw,
+                            "isDefault": stInfo.isDef && nKind === "sink",
+                            "state": ""
+                        });
+                    }
+                    root.audioProbeStatus = devs.length > 0 ? ("wpctl:" + devs.length) : "wpctl:0 設備";
+                } else if (raw.indexOf("__MODE_PACTL__") === 0) {
+                    var pParts = raw.split("__PACTL_SOURCES__");
+                    var dm = (pParts[0] || "").match(/__DEF__:([^\n]*)/);
+                    if (dm) defSink = dm[1].trim();
+                    function parsePactlSection(txt, pKind) {
+                        var lines = txt.split("\n");
+                        var cur = null;
+                        var inProps = false;
+                        function flushCur() {
+                            if (!cur || !cur.name) return;
+                            if (pKind === "source" && (cur.name.slice(-8) === ".monitor" || cur.props["device.class"] === "monitor")) return;
+                            var hw = root.isAudioHardware(cur.name, cur.props);
+                            var isDef = (pKind === "sink" && cur.name === defSink);
+                            if (isDef) { defVol = cur.vol; defMuted = cur.muted; }
+                            devs.push({
+                                "id": pKind === "sink" ? cur.name : ("source:" + cur.name),
+                                "pwId": 0,
+                                "kind": pKind,
+                                "name": cur.name,
+                                "desc": root.makeAudioDesc(cur.name, cur.desc, cur.props, hw),
+                                "vol": cur.vol,
+                                "muted": cur.muted,
+                                "isVirtual": !hw,
+                                "isDefault": isDef,
+                                "state": cur.state
+                            });
+                        }
+                        for (var i = 0; i < lines.length; i++) {
+                            var rawL = lines[i];
+                            if (/^(Sink|Source) #\d+/.test(rawL)) {
+                                flushCur();
+                                cur = { "name": "", "desc": "", "state": "", "vol": 50, "muted": false, "props": {} };
+                                inProps = false;
+                                continue;
+                            }
+                            if (!cur) continue;
+                            var s = rawL.trim();
+                            if (!inProps) {
+                                if (s.indexOf("Name:") === 0) cur.name = s.slice(5).trim();
+                                else if (s.indexOf("Description:") === 0) cur.desc = s.slice(12).trim();
+                                else if (s.indexOf("State:") === 0) cur.state = s.slice(6).trim();
+                                else if (s.indexOf("Mute:") === 0) cur.muted = (s.slice(5).trim().toLowerCase() === "yes");
+                                else if (s.indexOf("Volume:") === 0) {
+                                    var vm = s.match(/(\d+)%/);
+                                    if (vm) cur.vol = Math.max(0, Math.min(100, parseInt(vm[1], 10) || 0));
+                                } else if (s === "Properties:") inProps = true;
+                            } else {
+                                if (!/^(\t\t|        )/.test(rawL)) inProps = false;
+                                else if (s.indexOf("=") !== -1) {
+                                    var eq = s.indexOf("=");
+                                    cur.props[s.slice(0, eq).trim()] = s.slice(eq + 1).trim().replace(/^"|"$/g, "");
+                                }
+                            }
+                        }
+                        flushCur();
+                    }
+                    parsePactlSection(pParts[0] || "", "sink");
+                    parsePactlSection(pParts[1] || "", "source");
+                    root.audioProbeStatus = devs.length > 0 ? ("pactl:" + devs.length) : "pactl:0 設備";
+                } else {
+                    root.audioProbeStatus = "找不到 pw-dump / wpctl / pactl";
+                }
+
+                root.sortAudioDevices(devs);
+                if (defSink) root.defaultAudioSink = defSink;
+                if (defVol !== null) root.systemVolume = Math.max(0, Math.min(100, defVol));
+                if (defMuted !== null) root.systemMuted = !!defMuted;
+                root.audioDevices = devs;
+                if (!volApplyProc.running && volWriter.pendingCmd === "") {
+                    root.syncVolumeStates();
+                }
+            }
+        }
+    }
+
+    Timer {
+        interval: root.inspectMode ? 1500 : 4000
+        running: true
+        repeat: true
+        onTriggered: if (!audioProbeProc.running) audioProbeProc.running = true
+    }
+
+    Process {
+        id: volApplyProc
+        onExited: function() {
+            if (volWriter.pendingCmd !== "") {
+                var nextCmd = volWriter.pendingCmd;
+                volWriter.pendingCmd = "";
+                command = ["sh", "-c", "export PATH=\"$PATH:/run/current-system/sw/bin:/etc/profiles/per-user/$USER/bin:$HOME/.nix-profile/bin\"; " + nextCmd];
+                running = true;
+            }
+        }
+    }
+
+    QtObject {
         id: volWriter
-        function setVolume(pct) {
+        property string pendingCmd: ""
+        property var pendingTimers: ({})
+
+        function resolvePwId(devId) {
+            var dev = root.findAudioDeviceById(devId);
+            return (dev && dev.pwId) ? parseInt(dev.pwId, 10) : 0;
+        }
+
+        function buildVolumeCmd(devId, clamped) {
+            var wpVol = (clamped / 100.0).toFixed(2);
+            if (!devId || devId === "@DEFAULT_SINK@") {
+                return "(wpctl set-volume @DEFAULT_AUDIO_SINK@ " + wpVol + " 2>/dev/null || pactl set-sink-volume @DEFAULT_SINK@ " + clamped + "% 2>/dev/null || pamixer --set-volume " + clamped + ")";
+            }
+            var pwId = resolvePwId(devId);
+            var wpPart = pwId > 0 ? ("wpctl set-volume " + pwId + " " + wpVol + " 2>/dev/null || ") : "";
+            if (devId.indexOf("source:") === 0) {
+                var srcName = devId.slice(7);
+                return "(" + wpPart + "pactl set-source-volume " + JSON.stringify(srcName) + " " + clamped + "% 2>/dev/null || true)";
+            }
+            return "(" + wpPart + "pactl set-sink-volume " + JSON.stringify(devId) + " " + clamped + "% 2>/dev/null || true)";
+        }
+
+        function buildMuteCmd(devId, mutedBool) {
+            var flag = mutedBool ? "1" : "0";
+            if (!devId || devId === "@DEFAULT_SINK@") {
+                return "(wpctl set-mute @DEFAULT_AUDIO_SINK@ " + flag + " 2>/dev/null || pactl set-sink-mute @DEFAULT_SINK@ " + flag + " 2>/dev/null || pamixer " + (mutedBool ? "-m" : "-u") + ")";
+            }
+            var pwId = resolvePwId(devId);
+            var wpPart = pwId > 0 ? ("wpctl set-mute " + pwId + " " + flag + " 2>/dev/null || ") : "";
+            if (devId.indexOf("source:") === 0) {
+                var srcName = devId.slice(7);
+                return "(" + wpPart + "pactl set-source-mute " + JSON.stringify(srcName) + " " + flag + " 2>/dev/null || true)";
+            }
+            return "(" + wpPart + "pactl set-sink-mute " + JSON.stringify(devId) + " " + flag + " 2>/dev/null || true)";
+        }
+
+        function dispatchShell(cmdStr) {
+            if (volApplyProc.running) {
+                volWriter.pendingCmd = cmdStr;
+                return;
+            }
+            volApplyProc.command = ["sh", "-c", "export PATH=\"$PATH:/run/current-system/sw/bin:/etc/profiles/per-user/$USER/bin:$HOME/.nix-profile/bin\"; " + cmdStr];
+            volApplyProc.running = true;
+        }
+
+        function setSlotVolume(slotIdx, pct) {
+            var slots = root.volumeSlots || [];
+            if (slots.length === 0) return;
+            var idx = Math.max(0, Math.min(slots.length - 1, parseInt(slotIdx, 10) || 0));
+            var devId = (idx < slots.length && slots[idx]) ? String(slots[idx].device || "") : "";
+            if (!devId) return;
             var clamped = Math.max(0, Math.min(100, Math.round(pct)));
-            root.systemVolume = clamped;
-            if (clamped > 0 && root.systemMuted) root.systemMuted = false;
-            command = ["sh", "-c", "wpctl set-volume @DEFAULT_AUDIO_SINK@ " + (clamped / 100.0).toFixed(2) + " 2>/dev/null || pamixer --set-volume " + clamped];
-            running = false;
-            running = true;
+
+            // 立即樂觀更新 UI 滑塊狀態
+            var states = (root.volumeStates || []).slice();
+            if (states[idx]) {
+                states[idx] = {
+                    "vol": clamped,
+                    "muted": clamped > 0 ? false : states[idx].muted,
+                    "online": states[idx].online,
+                    "label": states[idx].label,
+                    "isVirtual": states[idx].isVirtual,
+                    "isDefault": states[idx].isDefault,
+                    "kind": states[idx].kind,
+                    "pwId": states[idx].pwId || 0
+                };
+                root.volumeStates = states;
+            }
+            if (devId === "@DEFAULT_SINK@" || devId === root.defaultAudioSink) {
+                root.systemVolume = clamped;
+                if (clamped > 0 && root.systemMuted) root.systemMuted = false;
+            }
+            // 同步更新 audioDevices 緩存，避免下次輪詢回彈
+            var devs = (root.audioDevices || []).slice();
+            for (var i = 0; i < devs.length; i++) {
+                if (devs[i] && (devs[i].id === devId || (devId === "@DEFAULT_SINK@" && devs[i].isDefault && devs[i].kind === "sink"))) {
+                    devs[i].vol = clamped;
+                    if (clamped > 0) devs[i].muted = false;
+                }
+            }
+            root.audioDevices = devs;
+
+            var cmd = buildVolumeCmd(devId, clamped);
+            if (clamped > 0) {
+                cmd = buildMuteCmd(devId, false) + "; " + cmd;
+            }
+            dispatchShell(cmd);
+        }
+
+        function toggleSlotMute(slotIdx) {
+            var slots = root.volumeSlots || [];
+            if (slots.length === 0) return;
+            var idx = Math.max(0, Math.min(slots.length - 1, parseInt(slotIdx, 10) || 0));
+            var devId = (idx < slots.length && slots[idx]) ? String(slots[idx].device || "") : "";
+            if (!devId) return;
+            var states = (root.volumeStates || []).slice();
+            var nextMuted = states[idx] ? !states[idx].muted : !root.systemMuted;
+            if (states[idx]) {
+                states[idx] = {
+                    "vol": states[idx].vol,
+                    "muted": nextMuted,
+                    "online": states[idx].online,
+                    "label": states[idx].label,
+                    "isVirtual": states[idx].isVirtual,
+                    "isDefault": states[idx].isDefault,
+                    "kind": states[idx].kind,
+                    "pwId": states[idx].pwId || 0
+                };
+                root.volumeStates = states;
+            }
+            if (devId === "@DEFAULT_SINK@" || devId === root.defaultAudioSink) {
+                root.systemMuted = nextMuted;
+            }
+            var devs = (root.audioDevices || []).slice();
+            for (var i = 0; i < devs.length; i++) {
+                if (devs[i] && (devs[i].id === devId || (devId === "@DEFAULT_SINK@" && devs[i].isDefault && devs[i].kind === "sink"))) {
+                    devs[i].muted = nextMuted;
+                }
+            }
+            root.audioDevices = devs;
+            dispatchShell(buildMuteCmd(devId, nextMuted));
+        }
+
+        function setVolume(pct) {
+            setSlotVolume(0, pct);
         }
         function toggleMute() {
-            root.systemMuted = !root.systemMuted;
-            command = ["sh", "-c", "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle 2>/dev/null || pamixer -t"];
-            running = false;
-            running = true;
+            toggleSlotMute(0);
         }
     }
 

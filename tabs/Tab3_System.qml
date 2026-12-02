@@ -3,7 +3,6 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Hyprland
 import Quickshell.Services.Mpris
-import Quickshell.Services.SystemTray
 
 Item {
     id: tab3
@@ -32,15 +31,24 @@ Item {
     property bool hasPairRequest: false
     property string pairReqMac: ""
     property string pairReqPasskey: ""
-    property bool trayMenuVisible: false
-    property var activeTrayMenu: null
     property bool ptmKeyPickerOpen: false
+    property int activeVolPickerSlot: -1
+
+    function slotAccentColor(idx) {
+        var mod = (parseInt(idx, 10) || 0) % 4;
+        if (mod === 0) return themeContext ? themeContext.geminiCyan : "#38bdf8";
+        if (mod === 1) return themeContext ? themeContext.geminiGold : "#fde047";
+        if (mod === 2) return themeContext ? themeContext.geminiPurple : "#c084fc";
+        return "#34d399";
+    }
 
     function ptmKeyDisplay(raw) {
         var k = String(raw || "v").toLowerCase();
         if (k === "capslock") return "CAPS";
         if (k === "grave") return "`";
         if (k === "space") return "SPC";
+        if (k === "lsuper") return "SUPER";
+        if (k === "rsuper") return "RSUPER";
         if (k === "mouse4") return "側鍵4";
         if (k === "mouse5") return "側鍵5";
         if (k === "mousemiddle") return "中鍵";
@@ -280,11 +288,6 @@ Item {
         }
     }
 
-    QsMenuOpener {
-        id: trayMenuOpener
-        menu: tab3.activeTrayMenu
-    }
-
     Row {
         anchors.fill: parent; anchors.leftMargin: 16; anchors.rightMargin: 16; spacing: 14
         readonly property real colW: (width - spacing) / 2
@@ -500,44 +503,452 @@ Item {
                         }
                     }
 
-                    // 音量滑塊
+                    // 可增刪自定義音頻設備音量控制（1~20路，硬件輸出 / PipeWire 虛擬模塊）
                     Rectangle {
-                        width: parent.width; height: 38; radius: 8; color: "#18181b"; border.color: "#27272a"; border.width: 1
-                        Row {
-                            anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10; spacing: 10
-                            Text {
-                                text: (rootContext && rootContext.systemMuted) ? "🔇" : "🔊"
-                                font.pixelSize: 14; anchors.verticalCenter: parent.verticalCenter
-                                MouseArea {
-                                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                    onClicked: if (volControl) volControl.toggleMute()
-                                }
-                            }
+                        id: volCardBox
+                        readonly property int slotCount: (rootContext && rootContext.volumeSlots && rootContext.volumeSlots.length > 0)
+                            ? rootContext.volumeSlots.length
+                            : 3
+                        width: parent.width
+                        implicitHeight: volCardCol.implicitHeight + 14
+                        radius: 8; color: "#18181b"
+                        border.color: tab3.activeVolPickerSlot >= 0 ? themeContext.geminiCyan : "#27272a"
+                        border.width: 1
+
+                        Column {
+                            id: volCardCol
+                            anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                            anchors.margins: 7; anchors.leftMargin: 10; anchors.rightMargin: 10
+                            spacing: 6
+
+                            // 標題列 + 通道數量加減按鈕 (1~20)
                             Item {
-                                id: volTrack
-                                width: parent.width - 72; height: 14; anchors.verticalCenter: parent.verticalCenter
-                                Rectangle {
-                                    anchors.verticalCenter: parent.verticalCenter; width: parent.width; height: 6; radius: 3; color: "#27272a"
-                                    Rectangle {
-                                        height: parent.height; radius: 3
-                                        width: parent.width * ((rootContext ? rootContext.systemVolume : 50) / 100.0)
-                                        color: (rootContext && rootContext.systemMuted) ? "#71717a" : themeContext.geminiCyan
+                                width: parent.width; height: 22
+                                Row {
+                                    anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; spacing: 5
+                                    Text {
+                                        text: "🎛️ 音頻設備音量"
+                                        color: "#e4e4e7"; font.pixelSize: 11; font.bold: true
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+                                    Text {
+                                        text: "(" + ((rootContext && rootContext.audioDevices) ? rootContext.audioDevices.length : 0) + " 設備)"
+                                        color: "#71717a"; font.family: "monospace"; font.pixelSize: 9
+                                        anchors.verticalCenter: parent.verticalCenter
                                     }
                                 }
-                                MouseArea {
-                                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                    function applyVol(mx) {
-                                        if (!volControl) return;
-                                        volControl.setVolume((mx / volTrack.width) * 100.0);
+                                Row {
+                                    anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 4
+                                    Rectangle {
+                                        width: 20; height: 18; radius: 4
+                                        color: volCardBox.slotCount > 1 ? "#27272a" : "#1c1c21"
+                                        border.color: volCardBox.slotCount > 1 ? "#3f3f46" : "#27272a"
+                                        border.width: 1
+                                        opacity: volCardBox.slotCount > 1 ? 1.0 : 0.45
+                                        Text { anchors.centerIn: parent; text: "−"; color: "#fca5a5"; font.pixelSize: 11; font.bold: true }
+                                        MouseArea {
+                                            enabled: volCardBox.slotCount > 1
+                                            anchors.fill: parent; cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                            onClicked: {
+                                                if (!rootContext) return;
+                                                if (tab3.activeVolPickerSlot >= volCardBox.slotCount - 1) {
+                                                    tab3.activeVolPickerSlot = -1;
+                                                }
+                                                rootContext.removeVolumeSlot();
+                                            }
+                                        }
                                     }
-                                    onPressed: function(m) { applyVol(m.x) }
-                                    onPositionChanged: function(m) { if (pressed) applyVol(m.x) }
+                                    Text {
+                                        text: volCardBox.slotCount + "/20"
+                                        color: "#a1a1aa"; font.family: "monospace"; font.pixelSize: 9; font.bold: true
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        horizontalAlignment: Text.AlignHCenter
+                                        width: 28
+                                    }
+                                    Rectangle {
+                                        width: 20; height: 18; radius: 4
+                                        color: volCardBox.slotCount < 20 ? "#27272a" : "#1c1c21"
+                                        border.color: volCardBox.slotCount < 20 ? "#3f3f46" : "#27272a"
+                                        border.width: 1
+                                        opacity: volCardBox.slotCount < 20 ? 1.0 : 0.45
+                                        Text { anchors.centerIn: parent; text: "+"; color: "#6ee7b7"; font.pixelSize: 11; font.bold: true }
+                                        MouseArea {
+                                            enabled: volCardBox.slotCount < 20
+                                            anchors.fill: parent; cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                            onClicked: {
+                                                if (rootContext) rootContext.addVolumeSlot();
+                                            }
+                                        }
+                                    }
+                                    Rectangle {
+                                        width: refreshAudioTxt.implicitWidth + 10; height: 18; radius: 5
+                                        color: "#27272a"; border.color: "#3f3f46"; border.width: 1
+                                        Text {
+                                            id: refreshAudioTxt
+                                            anchors.centerIn: parent
+                                            text: "🔄 掃描設備"
+                                            color: themeContext.geminiCyan; font.pixelSize: 9; font.bold: true
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                            onClicked: if (rootContext) rootContext.refreshAudioDevices()
+                                        }
+                                    }
                                 }
                             }
-                            Text {
-                                text: (rootContext ? rootContext.systemVolume : 50) + "%"
-                                color: "#a1a1aa"; font.family: "monospace"; font.pixelSize: 10; font.bold: true
-                                width: 32; horizontalAlignment: Text.AlignRight; anchors.verticalCenter: parent.verticalCenter
+
+                            // 動態音頻設備滑塊 (1~20條)
+                            Repeater {
+                                model: volCardBox.slotCount
+                                Rectangle {
+                                    id: slotRowBox
+                                    required property int index
+                                    readonly property var slotCfg: (rootContext && rootContext.volumeSlots && index < rootContext.volumeSlots.length)
+                                        ? rootContext.volumeSlots[index]
+                                        : { "device": "", "label": "通道 " + (index + 1) }
+                                    readonly property var slotState: (rootContext && rootContext.volumeStates && index < rootContext.volumeStates.length)
+                                        ? rootContext.volumeStates[index]
+                                        : { "vol": 0, "muted": false, "online": false, "label": "未指定", "isVirtual": false, "isDefault": false, "kind": "sink" }
+                                    readonly property string devId: String(slotCfg.device || "")
+                                    readonly property bool hasDevice: devId !== ""
+                                    readonly property bool isPickerTarget: tab3.activeVolPickerSlot === index
+                                    readonly property color accentCol: tab3.slotAccentColor(index)
+
+                                    width: parent.width
+                                    implicitHeight: slotInnerCol.implicitHeight + 8
+                                    radius: 6
+                                    color: isPickerTarget ? "#131b26" : "#121216"
+                                    border.color: isPickerTarget ? accentCol : "#23232a"
+                                    border.width: 1
+
+                                    Column {
+                                        id: slotInnerCol
+                                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                                        anchors.margins: 4; anchors.leftMargin: 7; anchors.rightMargin: 7
+                                        spacing: 4
+
+                                        // 設備選擇欄
+                                        Item {
+                                            width: parent.width; height: 18
+                                            Row {
+                                                anchors.left: parent.left; anchors.right: slotStatusBadge.left; anchors.rightMargin: 6
+                                                anchors.verticalCenter: parent.verticalCenter; spacing: 5
+
+                                                Rectangle {
+                                                    width: 20; height: 15; radius: 4
+                                                    color: slotRowBox.hasDevice ? "#1e293b" : "#27272a"
+                                                    border.color: slotRowBox.hasDevice ? slotRowBox.accentCol : "#3f3f46"
+                                                    border.width: 1
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    Text {
+                                                        anchors.centerIn: parent
+                                                        text: String(slotRowBox.index + 1)
+                                                        color: slotRowBox.hasDevice ? slotRowBox.accentCol : "#71717a"
+                                                        font.family: "monospace"; font.pixelSize: 9; font.bold: true
+                                                    }
+                                                }
+
+                                                Rectangle {
+                                                    visible: slotRowBox.hasDevice
+                                                    width: typeTagTxt.implicitWidth + 8; height: 15; radius: 4
+                                                    color: slotRowBox.devId === "@DEFAULT_SINK@" ? "#172554"
+                                                        : (slotRowBox.slotState.isVirtual ? "#2e1065" : "#052e16")
+                                                    border.color: slotRowBox.devId === "@DEFAULT_SINK@" ? "#38bdf8"
+                                                        : (slotRowBox.slotState.isVirtual ? "#c084fc" : "#34d399")
+                                                    border.width: 1
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    Text {
+                                                        id: typeTagTxt
+                                                        anchors.centerIn: parent
+                                                        text: slotRowBox.devId === "@DEFAULT_SINK@" ? "預設"
+                                                            : (slotRowBox.slotState.kind === "source" ? "虛擬源"
+                                                            : (slotRowBox.slotState.isVirtual ? "虛擬" : "硬件"))
+                                                        color: slotRowBox.devId === "@DEFAULT_SINK@" ? "#7dd3fc"
+                                                            : (slotRowBox.slotState.isVirtual ? "#e9d5ff" : "#6ee7b7")
+                                                        font.pixelSize: 8; font.bold: true
+                                                    }
+                                                }
+
+                                                Text {
+                                                    width: Math.max(40, parent.width - 78)
+                                                    elide: Text.ElideRight
+                                                    text: (slotRowBox.slotState.label || slotRowBox.slotCfg.label || "點擊選擇音頻設備") + (slotRowBox.isPickerTarget ? " ▴" : " ▾")
+                                                    color: slotRowBox.hasDevice ? "#e4e4e7" : "#71717a"
+                                                    font.pixelSize: 10; font.bold: slotRowBox.hasDevice
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                }
+                                            }
+
+                                            Row {
+                                                id: slotStatusBadge
+                                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 4
+                                                Rectangle {
+                                                    width: 6; height: 6; radius: 3
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    color: !slotRowBox.hasDevice ? "#52525b"
+                                                        : (slotRowBox.slotState.online ? "#4ade80" : "#f59e0b")
+                                                }
+                                                Text {
+                                                    visible: slotRowBox.hasDevice && !slotRowBox.slotState.online
+                                                    text: "離線"
+                                                    color: "#fbbf24"; font.pixelSize: 8; font.bold: true
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                }
+                                            }
+
+                                            MouseArea {
+                                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                                onClicked: {
+                                                    var nextSlot = tab3.activeVolPickerSlot === slotRowBox.index ? -1 : slotRowBox.index;
+                                                    tab3.activeVolPickerSlot = nextSlot;
+                                                    if (nextSlot >= 0 && rootContext) rootContext.refreshAudioDevices();
+                                                }
+                                            }
+                                        }
+
+                                        // 靜音按鈕 + 滑塊 + 百分比
+                                        Row {
+                                            width: parent.width; height: 20; spacing: 8
+                                            Text {
+                                                text: (!slotRowBox.hasDevice) ? "🔈" : (slotRowBox.slotState.muted ? "🔇" : "🔊")
+                                                font.pixelSize: 13
+                                                opacity: slotRowBox.hasDevice ? 1.0 : 0.45
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                MouseArea {
+                                                    enabled: slotRowBox.hasDevice
+                                                    anchors.fill: parent; cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                                    onClicked: if (volControl) volControl.toggleSlotMute(slotRowBox.index)
+                                                }
+                                            }
+                                            Item {
+                                                id: slotTrack
+                                                width: parent.width - 62; height: 16; anchors.verticalCenter: parent.verticalCenter
+                                                Rectangle {
+                                                    anchors.verticalCenter: parent.verticalCenter; width: parent.width; height: 6; radius: 3; color: "#27272a"
+                                                    Rectangle {
+                                                        height: parent.height; radius: 3
+                                                        width: slotRowBox.hasDevice ? (parent.width * (Math.max(0, Math.min(100, Number(slotRowBox.slotState.vol) || 0)) / 100.0)) : 0
+                                                        color: (!slotRowBox.hasDevice || slotRowBox.slotState.muted) ? "#52525b" : slotRowBox.accentCol
+                                                    }
+                                                }
+                                                MouseArea {
+                                                    enabled: slotRowBox.hasDevice
+                                                    anchors.fill: parent; cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                                    function applySlotVol(mx) {
+                                                        if (!volControl || slotTrack.width <= 0) return;
+                                                        volControl.setSlotVolume(slotRowBox.index, (mx / slotTrack.width) * 100.0);
+                                                    }
+                                                    onPressed: function(m) { applySlotVol(m.x) }
+                                                    onPositionChanged: function(m) { if (pressed) applySlotVol(m.x) }
+                                                    onWheel: function(w) {
+                                                        if (!volControl || !(w.modifiers & Qt.ShiftModifier)) {
+                                                            w.accepted = false;
+                                                            return;
+                                                        }
+                                                        w.accepted = true;
+                                                        var cur = Number(slotRowBox.slotState.vol) || 0;
+                                                        var step = w.angleDelta.y > 0 ? 2 : -2;
+                                                        volControl.setSlotVolume(slotRowBox.index, cur + step);
+                                                    }
+                                                }
+                                            }
+                                            Text {
+                                                text: slotRowBox.hasDevice ? ((Number(slotRowBox.slotState.vol) || 0) + "%") : "--"
+                                                color: slotRowBox.hasDevice ? (slotRowBox.slotState.muted ? "#71717a" : "#d4d4d8") : "#52525b"
+                                                font.family: "monospace"; font.pixelSize: 10; font.bold: true
+                                                width: 32; horizontalAlignment: Text.AlignRight; anchors.verticalCenter: parent.verticalCenter
+                                            }
+                                        }
+
+                                        // 內嵌設備選擇抽屜 (展開於當前點擊通道下方)
+                                        Rectangle {
+                                            visible: slotRowBox.isPickerTarget
+                                            width: parent.width
+                                            implicitHeight: slotRowBox.isPickerTarget ? (devPickerWrap.implicitHeight + 12) : 0
+                                            radius: 6; color: "#0f1014"
+                                            border.color: slotRowBox.accentCol
+                                            border.width: 1
+
+                                            Column {
+                                                id: devPickerWrap
+                                                anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                                                anchors.margins: 6
+                                                spacing: 5
+
+                                                Item {
+                                                    width: parent.width; height: 20
+                                                    Text {
+                                                        anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                                                        text: "選擇通道 " + (slotRowBox.index + 1) + " 音頻設備"
+                                                        color: "#e4e4e7"; font.pixelSize: 10; font.bold: true
+                                                    }
+                                                    Row {
+                                                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 4
+                                                        Rectangle {
+                                                            visible: volCardBox.slotCount > 1
+                                                            width: delSlotTxt.implicitWidth + 10; height: 18; radius: 4
+                                                            color: "#450a0a"; border.color: "#7f1d1d"; border.width: 1
+                                                            Text { id: delSlotTxt; anchors.centerIn: parent; text: "刪除"; color: "#fca5a5"; font.pixelSize: 9; font.bold: true }
+                                                            MouseArea {
+                                                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                                                onClicked: {
+                                                                    var targetIdx = slotRowBox.index;
+                                                                    tab3.activeVolPickerSlot = -1;
+                                                                    if (rootContext) rootContext.removeVolumeSlot(targetIdx);
+                                                                }
+                                                            }
+                                                        }
+                                                        Rectangle {
+                                                            width: clearSlotTxt.implicitWidth + 10; height: 18; radius: 4
+                                                            color: "#27272a"; border.color: "#3f3f46"; border.width: 1
+                                                            Text { id: clearSlotTxt; anchors.centerIn: parent; text: "清空"; color: "#a1a1aa"; font.pixelSize: 9; font.bold: true }
+                                                            MouseArea {
+                                                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                                                onClicked: {
+                                                                    if (rootContext) {
+                                                                        rootContext.setVolumeSlotDevice(slotRowBox.index, "", "通道 " + (slotRowBox.index + 1) + " (未指定)");
+                                                                    }
+                                                                    tab3.activeVolPickerSlot = -1;
+                                                                }
+                                                            }
+                                                        }
+                                                        Rectangle {
+                                                            width: 20; height: 18; radius: 4; color: "#27272a"; border.color: "#3f3f46"; border.width: 1
+                                                            Text { anchors.centerIn: parent; text: "✕"; color: "#fda4af"; font.pixelSize: 9; font.bold: true }
+                                                            MouseArea {
+                                                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                                                onClicked: tab3.activeVolPickerSlot = -1
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                Flickable {
+                                                    width: parent.width
+                                                    height: Math.min(200, pickerListCol.implicitHeight)
+                                                    contentHeight: pickerListCol.implicitHeight
+                                                    clip: true
+                                                    boundsBehavior: Flickable.StopAtBounds
+
+                                                    Column {
+                                                        id: pickerListCol
+                                                        width: parent.width
+                                                        spacing: 3
+
+                                                        // 系統預設主輸出選項
+                                                        Rectangle {
+                                                            readonly property bool isSelected: slotRowBox.devId === "@DEFAULT_SINK@"
+                                                            width: parent.width; height: 28; radius: 5
+                                                            color: isSelected ? "#172554" : "#18181b"
+                                                            border.color: isSelected ? themeContext.geminiCyan : "#27272a"
+                                                            border.width: 1
+                                                            Row {
+                                                                anchors.fill: parent; anchors.leftMargin: 7; anchors.rightMargin: 7; spacing: 6
+                                                                Rectangle {
+                                                                    width: 30; height: 15; radius: 4; color: "#0c4a6e"; border.color: "#38bdf8"; border.width: 1
+                                                                    anchors.verticalCenter: parent.verticalCenter
+                                                                    Text { anchors.centerIn: parent; text: "預設"; color: "#bae6fd"; font.pixelSize: 8; font.bold: true }
+                                                                }
+                                                                Text {
+                                                                    width: parent.width - 78
+                                                                    elide: Text.ElideRight
+                                                                    text: "⭐ 系統預設主輸出 (@DEFAULT_SINK@)"
+                                                                    color: "#f4f4f5"; font.pixelSize: 10; font.bold: true
+                                                                    anchors.verticalCenter: parent.verticalCenter
+                                                                }
+                                                                Text {
+                                                                    text: isSelected ? "✓" : ((rootContext ? rootContext.systemVolume : 50) + "%")
+                                                                    color: isSelected ? themeContext.geminiCyan : "#71717a"
+                                                                    font.family: "monospace"; font.pixelSize: 9; font.bold: true
+                                                                    width: 30; horizontalAlignment: Text.AlignRight
+                                                                    anchors.verticalCenter: parent.verticalCenter
+                                                                }
+                                                            }
+                                                            MouseArea {
+                                                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                                                onClicked: {
+                                                                    if (rootContext) {
+                                                                        rootContext.setVolumeSlotDevice(slotRowBox.index, "@DEFAULT_SINK@", "預設主輸出");
+                                                                    }
+                                                                    tab3.activeVolPickerSlot = -1;
+                                                                }
+                                                            }
+                                                        }
+
+                                                        // 系統掃描到的真實硬件與 PipeWire 虛擬模塊
+                                                        Repeater {
+                                                            model: (rootContext && rootContext.audioDevices) ? rootContext.audioDevices : []
+                                                            Rectangle {
+                                                                required property var modelData
+                                                                readonly property bool isSelected: slotRowBox.devId === String(modelData.id || "")
+                                                                width: parent.width; height: 34; radius: 5
+                                                                color: isSelected ? "#172554" : "#18181b"
+                                                                border.color: isSelected ? themeContext.geminiCyan : "#27272a"
+                                                                border.width: 1
+
+                                                                Row {
+                                                                    anchors.fill: parent; anchors.leftMargin: 7; anchors.rightMargin: 7; spacing: 6
+                                                                    Rectangle {
+                                                                        width: 30; height: 16; radius: 4
+                                                                        color: modelData.kind === "source" ? "#451a03" : (modelData.isVirtual ? "#2e1065" : "#052e16")
+                                                                        border.color: modelData.kind === "source" ? "#f59e0b" : (modelData.isVirtual ? "#c084fc" : "#34d399")
+                                                                        border.width: 1
+                                                                        anchors.verticalCenter: parent.verticalCenter
+                                                                        Text {
+                                                                            anchors.centerIn: parent
+                                                                            text: modelData.kind === "source" ? "音源" : (modelData.isVirtual ? "虛擬" : "硬件")
+                                                                            color: modelData.kind === "source" ? "#fde68a" : (modelData.isVirtual ? "#e9d5ff" : "#6ee7b7")
+                                                                            font.pixelSize: 8; font.bold: true
+                                                                        }
+                                                                    }
+                                                                    Column {
+                                                                        width: parent.width - 78
+                                                                        anchors.verticalCenter: parent.verticalCenter
+                                                                        spacing: 1
+                                                                        Text {
+                                                                            width: parent.width; elide: Text.ElideRight
+                                                                            text: String(modelData.desc || modelData.name || "Unknown")
+                                                                            color: "#f4f4f5"; font.pixelSize: 10; font.bold: true
+                                                                        }
+                                                                        Text {
+                                                                            width: parent.width; elide: Text.ElideRight
+                                                                            text: String(modelData.name || "")
+                                                                            color: "#71717a"; font.family: "monospace"; font.pixelSize: 8
+                                                                        }
+                                                                    }
+                                                                    Text {
+                                                                        text: isSelected ? "✓" : ((modelData.muted ? "🔇" : (modelData.vol + "%")))
+                                                                        color: isSelected ? themeContext.geminiCyan : "#a1a1aa"
+                                                                        font.family: "monospace"; font.pixelSize: 9; font.bold: true
+                                                                        width: 30; horizontalAlignment: Text.AlignRight
+                                                                        anchors.verticalCenter: parent.verticalCenter
+                                                                    }
+                                                                }
+
+                                                                MouseArea {
+                                                                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                                                    onClicked: {
+                                                                        if (rootContext) {
+                                                                            rootContext.setVolumeSlotDevice(slotRowBox.index, modelData.id, modelData.desc || modelData.name);
+                                                                        }
+                                                                        tab3.activeVolPickerSlot = -1;
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+
+                                                        Text {
+                                                            visible: !rootContext || !rootContext.audioDevices || rootContext.audioDevices.length === 0
+                                                            width: parent.width
+                                                            text: "⚠️ 未掃描到額外 PipeWire / PulseAudio 設備（狀態: " + (rootContext ? rootContext.audioProbeStatus : "無上下文") + " · 點擊「🔄 掃描設備」）"
+                                                            color: "#71717a"; font.pixelSize: 9; wrapMode: Text.WordWrap
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -682,6 +1093,7 @@ Item {
                                                 { "k": "f8", "label": "F8" },
                                                 { "k": "ralt", "label": "RALT" },
                                                 { "k": "rctrl", "label": "RCTRL" },
+                                                { "k": "lsuper", "label": "SUPER" },
                                                 { "k": "mouse4", "label": "側鍵4" },
                                                 { "k": "mouse5", "label": "側鍵5" },
                                                 { "k": "mousemiddle", "label": "中鍵" }
@@ -724,7 +1136,7 @@ Item {
                                                 Text {
                                                     visible: ptmCustomInput.text.length === 0
                                                     anchors.verticalCenter: parent.verticalCenter
-                                                    text: "自定義: a-z, f1-f12, capslock, mouse4..."
+                                                    text: "自定義: a-z, f1-f12, super, capslock, mouse4..."
                                                     color: "#52525b"; font.pixelSize: 9
                                                 }
                                                 onAccepted: {
@@ -1155,85 +1567,6 @@ Item {
                         }
                     }
                 }
-
-                // 系統托盤圖標 + IME 輸入法微膠囊
-                Item {
-                    width: parent.width; height: 24
-                    Row {
-                        anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; spacing: 6
-                        Repeater {
-                            model: SystemTray.items
-                            Rectangle {
-                                required property var modelData
-                                width: 22; height: 22; radius: 5; color: "#18181b"; border.color: "#27272a"; border.width: 1
-                                Image { anchors.centerIn: parent; width: 14; height: 14; source: modelData.icon || "" }
-                                MouseArea {
-                                    anchors.fill: parent; acceptedButtons: Qt.LeftButton | Qt.RightButton
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: function(m) {
-                                        if (m.button === Qt.RightButton && modelData.hasMenu) {
-                                            tab3.activeTrayMenu = modelData.menu;
-                                            tab3.trayMenuVisible = !tab3.trayMenuVisible;
-                                        } else {
-                                            modelData.activate();
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    Rectangle {
-                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                        width: 82; height: 24; radius: 6; color: "#18181b"; border.color: "#27272a"; border.width: 1
-                        Text {
-                            anchors.centerIn: parent
-                            text: "⌨ " + (rootContext ? rootContext.currentIme : "EN (英文)")
-                            color: "#e4e4e7"; font.pixelSize: 8; font.bold: true
-                        }
-                        MouseArea {
-                            anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                            onClicked: if (scriptRunner) scriptRunner.run("fcitx5-remote -t")
-                        }
-                    }
-                }
-
-                // 自定義暗色托盤右鍵菜單
-                Rectangle {
-                    visible: tab3.trayMenuVisible
-                    readonly property int menuCount: (trayMenuOpener.children && trayMenuOpener.children.values) ? trayMenuOpener.children.values.length : 0
-                    width: 210; height: Math.max(32, menuCount * 24 + 10); radius: 8
-                    color: "#18181b"; border.color: themeContext.geminiGold; border.width: 1
-                    Column {
-                        anchors.fill: parent; anchors.margins: 5; spacing: 2
-                        Repeater {
-                            model: trayMenuOpener.children
-                            Rectangle {
-                                required property var modelData
-                                width: parent.width; height: modelData.isSeparator ? 5 : 22; radius: 4
-                                color: (!modelData.isSeparator && mma.containsMouse) ? "#27272a" : "transparent"
-                                Rectangle {
-                                    visible: !!modelData.isSeparator
-                                    anchors.centerIn: parent; width: parent.width - 8; height: 1; color: "#27272a"
-                                }
-                                Text {
-                                    visible: !modelData.isSeparator
-                                    anchors.left: parent.left; anchors.leftMargin: 8; anchors.verticalCenter: parent.verticalCenter
-                                    width: parent.width - 16; elide: Text.ElideRight
-                                    text: modelData.text || ""
-                                    color: (modelData.enabled !== false) ? "#f4f4f5" : "#52525b"
-                                    font.pixelSize: 10
-                                }
-                                MouseArea {
-                                    id: mma
-                                    visible: !modelData.isSeparator && (modelData.enabled !== false)
-                                    anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                    onClicked: { modelData.triggered(); tab3.trayMenuVisible = false; }
-                                }
-                            }
-                        }
-                    }
-                }
             }
         }
 
@@ -1247,12 +1580,67 @@ Item {
 
             // 原右下角：邊緣光學與感官控制
             Rectangle {
-                width: parent.width; height: 176; radius: 12
+                width: parent.width; implicitHeight: opticalCol.implicitHeight + 26; radius: 12
                 color: "#e6141418"
                 border.color: themeContext ? themeContext.geminiCoral : "#fb7185"; border.width: 1
 
+                component AlarmStepBtn: Rectangle {
+                    id: aStepBtn
+                    property string sym: "+"
+                    property int dir: 1
+                    property int activeGear: 0
+                    property real holdStartMs: 0
+                    property real lastTickMs: 0
+                    property real accum: 0
+
+                    width: 22; height: 22; radius: 5
+                    color: aStepMa.pressed ? "#52525b" : (aStepMa.containsMouse ? "#3f3f46" : "#27272a")
+                    border.color: aStepMa.pressed ? themeContext.alarmColor : "#3f3f46"; border.width: 1
+                    Text {
+                        anchors.centerIn: parent; text: aStepBtn.sym
+                        color: aStepBtn.dir > 0 ? themeContext.geminiGold : "#ffffff"
+                        font.bold: true; font.pixelSize: 12
+                    }
+                    Timer {
+                        id: aHoldTimer
+                        interval: 10; repeat: true
+                        onTriggered: {
+                            var now = Date.now();
+                            var dt = now - aStepBtn.lastTickMs;
+                            aStepBtn.lastTickMs = now;
+                            var held = now - aStepBtn.holdStartMs;
+                            var rate = held < 10000 ? 1 : (held < 20000 ? 10 : 100);
+                            aStepBtn.activeGear = rate;
+                            aStepBtn.accum += (dt / 1000.0) * rate;
+                            var steps = Math.floor(aStepBtn.accum);
+                            if (steps >= 1) {
+                                aStepBtn.accum -= steps;
+                                if (rootContext) rootContext.stepAlarmMinutes(aStepBtn.dir * steps);
+                            }
+                        }
+                    }
+                    MouseArea {
+                        id: aStepMa
+                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onPressed: {
+                            if (rootContext) rootContext.stepAlarmMinutes(aStepBtn.dir);
+                            if (soundContext) soundContext.play(themeContext.soundClick);
+                            var t = Date.now();
+                            aStepBtn.holdStartMs = t;
+                            aStepBtn.lastTickMs = t;
+                            aStepBtn.accum = 0;
+                            aStepBtn.activeGear = 1;
+                            aHoldTimer.start();
+                        }
+                        onReleased: { aHoldTimer.stop(); aStepBtn.activeGear = 0; }
+                        onCanceled: { aHoldTimer.stop(); aStepBtn.activeGear = 0; }
+                    }
+                }
+
                 Column {
-                    anchors.fill: parent; anchors.margins: 14; spacing: 10
+                    id: opticalCol
+                    anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                    anchors.margins: 14; spacing: 9
                     Text {
                         anchors.horizontalCenter: parent.horizontalCenter
                         text: "⬡ 边缘光学与感官控制"
@@ -1334,63 +1722,350 @@ Item {
                         }
                     }
 
-                    // 目标时间步进器
-                    Row {
-                        anchors.horizontalCenter: parent.horizontalCenter; spacing: 8
-                        Text { text: "目标时间:"; color: "#94a3b8"; font.pixelSize: 11; anchors.verticalCenter: parent.verticalCenter }
-
-                        Rectangle {
-                            width: 20; height: 20; radius: 4; color: "#27272a"
-                            Text { anchors.centerIn: parent; text: "-"; color: "#ffffff"; font.bold: true; font.pixelSize: 12 }
-                            MouseArea {
-                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                onClicked: {
-                                    if (rootContext) rootContext.alarmHour = ((rootContext.alarmHour - themeContext.alarmHourStep) % 12 + 12) % 12;
-                                    if (soundContext) soundContext.play(themeContext.soundClick);
-                                }
-                            }
-                        }
+                    // 目標時間 4 位數字格式 (0730) + 1/s -> 10/s -> 100/s 長按加速步進器
+                    Item {
+                        width: parent.width; height: 24
                         Text {
-                            text: (rootContext && rootContext.alarmHour < 10 ? "0" : "") + (rootContext ? rootContext.alarmHour : 7) + "点"
-                            color: themeContext.alarmColor; font.family: "monospace"; font.pixelSize: 12; font.bold: true
-                            anchors.verticalCenter: parent.verticalCenter
-                        }
-                        Rectangle {
-                            width: 20; height: 20; radius: 4; color: "#27272a"
-                            Text { anchors.centerIn: parent; text: "+"; color: "#ffffff"; font.bold: true; font.pixelSize: 12 }
-                            MouseArea {
-                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                onClicked: {
-                                    if (rootContext) rootContext.alarmHour = (rootContext.alarmHour + themeContext.alarmHourStep) % 12;
-                                    if (soundContext) soundContext.play(themeContext.soundClick);
-                                }
-                            }
+                            anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                            text: "目標時間:"
+                            color: "#94a3b8"; font.pixelSize: 11
                         }
 
-                        Rectangle {
-                            width: 20; height: 20; radius: 4; color: "#27272a"
-                            Text { anchors.centerIn: parent; text: "-"; color: "#ffffff"; font.bold: true; font.pixelSize: 12 }
-                            MouseArea {
-                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                onClicked: {
-                                    if (rootContext) rootContext.alarmMinute = ((rootContext.alarmMinute - themeContext.alarmMinuteStep) % 60 + 60) % 60;
-                                    if (soundContext) soundContext.play(themeContext.soundClick);
+                        Row {
+                            anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 6
+
+                            Rectangle {
+                                readonly property int gear: Math.max(alarmMinusBtn.activeGear, alarmPlusBtn.activeGear)
+                                visible: gear > 1
+                                width: gearTxt.implicitWidth + 10; height: 18; radius: 9
+                                anchors.verticalCenter: parent.verticalCenter
+                                color: gear >= 100 ? "#4c0519" : "#172554"
+                                border.color: gear >= 100 ? "#fb7185" : themeContext.geminiCyan; border.width: 1
+                                Text {
+                                    id: gearTxt; anchors.centerIn: parent
+                                    text: "⚡" + parent.gear + "/s"
+                                    color: gear >= 100 ? "#fda4af" : "#7dd3fc"
+                                    font.family: "monospace"; font.pixelSize: 8; font.bold: true
+                                }
+                            }
+
+                            AlarmStepBtn {
+                                id: alarmMinusBtn
+                                sym: "-"; dir: -1
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+
+                            Rectangle {
+                                width: 58; height: 22; radius: 5
+                                color: "#09090b"
+                                border.color: alarmHhmmInput.activeFocus ? themeContext.alarmColor : "#3f3f46"; border.width: 1
+                                anchors.verticalCenter: parent.verticalCenter
+
+                                TextInput {
+                                    id: alarmHhmmInput
+                                    anchors.fill: parent
+                                    verticalAlignment: TextInput.AlignVCenter
+                                    horizontalAlignment: TextInput.AlignHCenter
+                                    font.family: "monospace"; font.pixelSize: 12; font.bold: true
+                                    color: themeContext.alarmColor
+                                    selectByMouse: true
+                                    maximumLength: 4
+                                    validator: RegularExpressionValidator { regularExpression: /[0-9]{0,4}/ }
+                                    readonly property string formattedHHMM: {
+                                        var h = rootContext ? rootContext.alarmHour : 7;
+                                        var m = rootContext ? rootContext.alarmMinute : 30;
+                                        return (h < 10 ? "0" : "") + h + (m < 10 ? "0" : "") + m;
+                                    }
+                                    Component.onCompleted: text = formattedHHMM
+                                    Binding {
+                                        target: alarmHhmmInput
+                                        property: "text"
+                                        value: alarmHhmmInput.formattedHHMM
+                                        when: !alarmHhmmInput.activeFocus
+                                    }
+                                    onActiveFocusChanged: {
+                                        if (activeFocus) {
+                                            text = formattedHHMM;
+                                            selectAll();
+                                        }
+                                    }
+                                    function commitHHMM() {
+                                        var d = String(text || "").replace(/[^0-9]/g, "");
+                                        if (d.length >= 3 && rootContext) {
+                                            var padded = d.length === 3 ? ("0" + d) : d.slice(0, 4);
+                                            var hh = Math.min(23, parseInt(padded.slice(0, 2), 10) || 0);
+                                            var mm = Math.min(59, parseInt(padded.slice(2, 4), 10) || 0);
+                                            rootContext.setAlarmTimeHHMM(hh, mm);
+                                            if (soundContext) soundContext.play(themeContext.soundClick);
+                                        }
+                                        text = formattedHHMM;
+                                    }
+                                    onEditingFinished: commitHHMM()
+                                    Keys.onReturnPressed: { commitHHMM(); focus = false; }
+                                    Keys.onEnterPressed: { commitHHMM(); focus = false; }
+                                }
+                            }
+
+                            AlarmStepBtn {
+                                id: alarmPlusBtn
+                                sym: "+"; dir: 1
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                        }
+                    }
+
+                    // 自定義鬧鐘音頻文件設置
+                    Item {
+                        width: parent.width; height: 24
+                        Text {
+                            id: alarmAudioLbl
+                            anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                            text: "鬧鐘音頻:"
+                            color: "#94a3b8"; font.pixelSize: 11
+                        }
+
+                        Row {
+                            anchors.left: alarmAudioLbl.right; anchors.leftMargin: 8
+                            anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                            spacing: 4
+
+                            Rectangle {
+                                width: parent.width - (alarmPickBtn.width + alarmPlayBtn.width + (alarmClearBtn.visible ? alarmClearBtn.width + 4 : 0) + 8)
+                                height: 22; radius: 5
+                                color: "#09090b"
+                                border.color: alarmAudioInput.activeFocus ? themeContext.alarmColor : "#3f3f46"; border.width: 1
+                                clip: true
+
+                                TextInput {
+                                    id: alarmAudioInput
+                                    anchors.fill: parent; anchors.leftMargin: 6; anchors.rightMargin: 6
+                                    verticalAlignment: TextInput.AlignVCenter
+                                    font.family: "monospace"; font.pixelSize: 9
+                                    color: (rootContext && rootContext.alarmSoundFile) ? "#e4e4e7" : "#71717a"
+                                    selectByMouse: true
+                                    readonly property string savedPath: rootContext ? rootContext.alarmSoundFile : ""
+                                    Component.onCompleted: text = savedPath
+                                    Binding {
+                                        target: alarmAudioInput
+                                        property: "text"
+                                        value: alarmAudioInput.savedPath
+                                        when: !alarmAudioInput.activeFocus
+                                    }
+                                    onActiveFocusChanged: {
+                                        if (activeFocus) text = savedPath;
+                                    }
+                                    function commitPath() {
+                                        if (rootContext) rootContext.alarmSoundFile = String(text || "").trim();
+                                    }
+                                    onTextChanged: if (activeFocus) commitPath()
+                                    onEditingFinished: commitPath()
+                                    Keys.onReturnPressed: { commitPath(); focus = false; }
+                                    Keys.onEnterPressed: { commitPath(); focus = false; }
+
+                                    Text {
+                                        visible: !alarmAudioInput.activeFocus && alarmAudioInput.savedPath === ""
+                                        anchors.fill: parent
+                                        verticalAlignment: Text.AlignVCenter
+                                        text: "可貼上絕對路徑或點 📂 選檔 (預設 bell)"
+                                        color: "#71717a"; font.pixelSize: 9; elide: Text.ElideRight
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                id: alarmPickBtn
+                                readonly property bool browserOn: !!(rootContext && rootContext.alarmBrowserOpen)
+                                width: 34; height: 22; radius: 5
+                                color: browserOn ? "#312e81" : "#1e1b4b"
+                                border.color: browserOn ? "#fde047" : themeContext.alarmColor; border.width: 1
+                                Text { anchors.centerIn: parent; text: "📂"; font.pixelSize: 10 }
+                                MouseArea {
+                                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                    onClicked: if (rootContext) rootContext.pickAlarmSoundFile()
+                                }
+                            }
+
+                            Rectangle {
+                                id: alarmPlayBtn
+                                readonly property bool isPlaying: !!(rootContext && rootContext.alarmAudioPlaying)
+                                width: 24; height: 22; radius: 5
+                                color: isPlaying ? "#4c0519" : "#27272a"
+                                border.color: isPlaying ? "#fb7185" : "#3f3f46"; border.width: 1
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: parent.isPlaying ? "■" : "▶"
+                                    color: parent.isPlaying ? "#fda4af" : themeContext.geminiGold
+                                    font.pixelSize: 9; font.bold: true
+                                }
+                                MouseArea {
+                                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        if (!rootContext) return;
+                                        alarmAudioInput.commitPath();
+                                        if (rootContext.alarmAudioPlaying) rootContext.stopAlarmSound();
+                                        else rootContext.playAlarmSound();
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                id: alarmClearBtn
+                                visible: !!(rootContext && rootContext.alarmSoundFile !== "")
+                                width: 20; height: 22; radius: 5
+                                color: "#27272a"; border.color: "#3f3f46"; border.width: 1
+                                Text { anchors.centerIn: parent; text: "✕"; color: "#a1a1aa"; font.pixelSize: 9; font.bold: true }
+                                MouseArea {
+                                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        if (rootContext) {
+                                            rootContext.stopAlarmSound();
+                                            rootContext.alarmSoundFile = "";
+                                        }
+                                    }
                                 }
                             }
                         }
-                        Text {
-                            text: (rootContext && rootContext.alarmMinute < 10 ? "0" : "") + (rootContext ? rootContext.alarmMinute : 30) + "分"
-                            color: themeContext.alarmColor; font.family: "monospace"; font.pixelSize: 12; font.bold: true
-                            anchors.verticalCenter: parent.verticalCenter
-                        }
-                        Rectangle {
-                            width: 20; height: 20; radius: 4; color: "#27272a"
-                            Text { anchors.centerIn: parent; text: "+"; color: themeContext.geminiGold; font.bold: true; font.pixelSize: 12 }
-                            MouseArea {
-                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                onClicked: {
-                                    if (rootContext) rootContext.alarmMinute = (rootContext.alarmMinute + themeContext.alarmMinuteStep) % 60;
-                                    if (soundContext) soundContext.play(themeContext.soundClick);
+                    }
+
+                    // 📂 內建鬧鐘音頻文件瀏覽器 (無須 zenity / kdialog / tkinter 即可直接選擇音頻)
+                    Rectangle {
+                        id: alarmBrowserDrawer
+                        visible: !!(rootContext && rootContext.alarmBrowserOpen)
+                        width: parent.width
+                        height: visible ? (browserHeaderCol.implicitHeight + 178) : 0
+                        radius: 8
+                        color: "#09090b"
+                        border.color: themeContext ? themeContext.alarmColor : "#f59e0b"
+                        border.width: 1
+                        clip: true
+
+                        Column {
+                            anchors.fill: parent
+                            anchors.margins: 8
+                            spacing: 6
+
+                            Column {
+                                id: browserHeaderCol
+                                width: parent.width
+                                spacing: 5
+
+                                Item {
+                                    width: parent.width; height: 20
+                                    Text {
+                                        anchors.left: parent.left; anchors.right: browserCloseRow.left; anchors.rightMargin: 6; anchors.verticalCenter: parent.verticalCenter
+                                        text: "📂 " + ((rootContext && rootContext.alarmBrowserDir) ? rootContext.alarmBrowserDir : "~")
+                                        color: "#e4e4e7"; font.family: "monospace"; font.pixelSize: 9; elide: Text.ElideMiddle
+                                    }
+                                    Row {
+                                        id: browserCloseRow
+                                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 4
+                                        Rectangle {
+                                            width: showAllTxt.implicitWidth + 10; height: 18; radius: 4
+                                            color: (rootContext && rootContext.alarmBrowserShowAll) ? "#1e3a8a" : "#27272a"
+                                            border.color: (rootContext && rootContext.alarmBrowserShowAll) ? "#60a5fa" : "#3f3f46"; border.width: 1
+                                            Text {
+                                                id: showAllTxt; anchors.centerIn: parent
+                                                text: (rootContext && rootContext.alarmBrowserShowAll) ? "全部檔案" : "僅音頻"
+                                                color: (rootContext && rootContext.alarmBrowserShowAll) ? "#93c5fd" : "#a1a1aa"
+                                                font.pixelSize: 8; font.bold: true
+                                            }
+                                            MouseArea {
+                                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                                onClicked: {
+                                                    if (!rootContext) return;
+                                                    rootContext.alarmBrowserShowAll = !rootContext.alarmBrowserShowAll;
+                                                    rootContext.browseAlarmDir(rootContext.alarmBrowserDir);
+                                                }
+                                            }
+                                        }
+                                        Rectangle {
+                                            width: 18; height: 18; radius: 4; color: "#27272a"
+                                            Text { anchors.centerIn: parent; text: "✕"; color: "#fda4af"; font.pixelSize: 9; font.bold: true }
+                                            MouseArea {
+                                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                                onClicked: if (rootContext) rootContext.closeAlarmFileBrowser()
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Row {
+                                    width: parent.width; spacing: 4
+                                    Repeater {
+                                        model: [
+                                            { label: "⬆ 上層", path: rootContext ? rootContext.alarmBrowserParent : "/" },
+                                            { label: "🏠 Home", path: rootContext ? rootContext.alarmBrowserHome : "~" },
+                                            { label: "🎵 Music", path: rootContext ? rootContext.alarmBrowserMusic : "~/Music" },
+                                            { label: "⬇ Downloads", path: rootContext ? rootContext.alarmBrowserDownloads : "~/Downloads" }
+                                        ]
+                                        Rectangle {
+                                            required property var modelData
+                                            width: navLbl.implicitWidth + 10; height: 18; radius: 4
+                                            color: "#18181b"; border.color: "#3f3f46"; border.width: 1
+                                            Text { id: navLbl; anchors.centerIn: parent; text: modelData.label; color: "#cbd5e1"; font.pixelSize: 8; font.bold: true }
+                                            MouseArea {
+                                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                                onClicked: if (rootContext) rootContext.browseAlarmDir(modelData.path)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            ListView {
+                                id: alarmBrowserList
+                                width: parent.width
+                                height: parent.height - browserHeaderCol.implicitHeight - 6
+                                clip: true
+                                spacing: 3
+                                model: rootContext ? rootContext.alarmBrowserEntries : []
+
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    width: alarmBrowserList.width
+                                    height: 22
+                                    radius: 4
+                                    readonly property bool isCurrent: !!(rootContext && !modelData.isDir && rootContext.alarmSoundFile === modelData.path)
+                                    color: isCurrent ? "#312e81" : (entryMa.containsMouse ? "#27272a" : "#141418")
+                                    border.color: isCurrent ? themeContext.alarmColor : "#27272a"
+                                    border.width: 1
+
+                                    Row {
+                                        anchors.fill: parent; anchors.leftMargin: 6; anchors.rightMargin: 6; spacing: 6
+                                        Text {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: modelData.isDir ? "📁" : "🎵"
+                                            font.pixelSize: 10
+                                        }
+                                        Text {
+                                            width: parent.width - 24
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: String(modelData.name || "")
+                                            color: modelData.isDir ? "#fde68a" : (isCurrent ? "#ffffff" : "#e4e4e7")
+                                            font.family: "monospace"; font.pixelSize: 9; elide: Text.ElideMiddle
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        id: entryMa
+                                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            if (!rootContext) return;
+                                            if (modelData.isDir) {
+                                                rootContext.browseAlarmDir(modelData.path);
+                                            } else {
+                                                rootContext.alarmSoundFile = String(modelData.path || "");
+                                                rootContext.closeAlarmFileBrowser();
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    visible: alarmBrowserList.count === 0
+                                    text: (rootContext && rootContext.alarmBrowserLoading) ? "載入目錄中..." : "此目錄無匹配音頻文件（可點右上角「僅音頻」切換顯示全部）"
+                                    color: "#71717a"; font.pixelSize: 9
                                 }
                             }
                         }
@@ -1413,16 +2088,6 @@ Item {
                             text: "HYPRLAND TELEMETRY"
                             color: themeContext ? themeContext.geminiRose : "#f43f5e"
                             font.pixelSize: 10; font.bold: true; font.letterSpacing: 1
-                        }
-                        Rectangle {
-                            anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                            width: curTxt.implicitWidth + 16; height: 20; radius: 10
-                            color: "#1e1b4b"; border.color: themeContext.geminiCyan; border.width: 1
-                            Text {
-                                id: curTxt; anchors.centerIn: parent
-                                text: "🖱️ 實時: " + (rootContext ? rootContext.liveCursorPos : "0, 0")
-                                color: "#ffffff"; font.family: "monospace"; font.pixelSize: 9; font.bold: true
-                            }
                         }
                     }
 

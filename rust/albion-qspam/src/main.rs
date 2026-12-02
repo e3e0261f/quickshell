@@ -1,10 +1,10 @@
 use evdev::{EventSummary, KeyCode};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
     Arc,
 };
 use std::thread;
@@ -14,15 +14,16 @@ use std::time::{Duration, Instant};
 const DEFAULT_FLAG_FILE: &str = "/tmp/q_spam_enabled";
 
 // 預設邏輯時間參數（可用 --delay / --interval 微調）
-const DEFAULT_INITIAL_DELAY_MS: u64 = 130; // 按下後持續按住多久開始連發
+const DEFAULT_INITIAL_DELAY_MS: u64 = 180; // 按下後持續按住多久開始連發（避開正常打字短按）
 const DEFAULT_SPAM_INTERVAL_MS: u64 = 30;  // 連發週期：每 30ms 一次
 const KEY_HOLD_MS: u64 = 12;               // --key-state 模式下每次 down -> up 的持續時間
 
 /// 單一按鍵的獨立狀態追蹤器
 struct KeyState {
     key_str: &'static str,
-    held: AtomicBool,
+    hold_count: AtomicUsize,
     press_seq: AtomicU64,
+    emit_pending: AtomicBool,
 }
 
 /// 將參數字串轉換為 (evdev::KeyCode, Hyprland 按鍵名稱)
@@ -163,7 +164,7 @@ fn is_active_hold(
     expected_seq: u64,
     flag_enabled: &AtomicBool,
 ) -> bool {
-    state.held.load(Ordering::SeqCst)
+    state.hold_count.load(Ordering::SeqCst) > 0
         && mod_mask.load(Ordering::SeqCst) == 0
         && state.press_seq.load(Ordering::SeqCst) == expected_seq
         && flag_enabled.load(Ordering::SeqCst)
@@ -203,6 +204,8 @@ fn print_usage(prog: &str) {
          \t--no-flag                忽略開關檔案，只要程式運行就生效\n\
          \t--delay <ms>             按住多久開始連發 (預設: {}ms)\n\
          \t--interval <ms>          連發週期 (預設: {}ms)\n\
+         \t--emit-first             按下瞬間立即觸發 1 次 (預設啟用)\n\
+         \t--no-emit-first          關閉按下瞬間補發 (僅依靠系統原生直通)\n\
          \t--key-state              使用 down/up 狀態模式發送按鍵\n\
          \t-d, --debug              印出除錯日誌",
         prog, prog, prog, prog, DEFAULT_FLAG_FILE, DEFAULT_INITIAL_DELAY_MS, DEFAULT_SPAM_INTERVAL_MS
@@ -213,6 +216,7 @@ fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let mut debug = false;
     let mut use_key_state = false;
+    let mut emit_first = true;
     let mut no_flag = false;
     let mut flag_file = DEFAULT_FLAG_FILE.to_string();
     let mut initial_delay_ms = DEFAULT_INITIAL_DELAY_MS;
@@ -228,6 +232,8 @@ fn main() -> std::io::Result<()> {
             }
             "-d" | "--debug" => debug = true,
             "--key-state" => use_key_state = true,
+            "--emit-first" => emit_first = true,
+            "--no-emit-first" => emit_first = false,
             "--no-flag" => no_flag = true,
             "--flag" => {
                 i += 1;
@@ -296,8 +302,9 @@ fn main() -> std::io::Result<()> {
                         kc.code(),
                         Arc::new(KeyState {
                             key_str: kstr,
-                            held: AtomicBool::new(false),
+                            hold_count: AtomicUsize::new(0),
                             press_seq: AtomicU64::new(0),
+                            emit_pending: AtomicBool::new(false),
                         }),
                     );
                     registered_names.push(kstr);
@@ -353,14 +360,19 @@ fn main() -> std::io::Result<()> {
                     thread::park_timeout(Duration::from_millis(50));
                     continue;
                 }
+                let pending = state.emit_pending.swap(false, Ordering::SeqCst);
                 handled_seq = current_seq;
+
+                let press_start = Instant::now();
+                // 按下瞬間立即觸發第 1 下（即使極短按已鬆手也不漏觸發）
+                if pending && emit_first {
+                    send_one_key(&sock, state.key_str, use_key_state, debug);
+                }
 
                 if !is_active_hold(&state, &mods, current_seq, &f_enabled) {
                     continue;
                 }
 
-                // 實體按下時系統已發出第 1 下，等待啟動閾值後進入高頻連發
-                let press_start = Instant::now();
                 let spam_start_at = press_start + Duration::from_millis(initial_delay_ms);
                 if !wait_until_or_stop(spam_start_at, &state, &mods, current_seq, &f_enabled) {
                     continue;
@@ -414,8 +426,8 @@ fn main() -> std::io::Result<()> {
         });
     }
 
-    // 3. 被動監聽物理鍵盤（不 grab、不建虛擬設備）並精準喚醒對應按鍵的工作執行緒
-    let mut found_kbd = false;
+    // 3. 被動監聽物理鍵盤（不 grab、不建虛擬設備，原生按鍵零延遲直通）並精準喚醒對應按鍵的工作執行緒
+    let mut kbd_count: usize = 0;
     for (path, mut dev) in evdev::enumerate() {
         let name = dev.name().unwrap_or("unknown").to_string();
         if name.contains("ydotool")
@@ -433,7 +445,7 @@ fn main() -> std::io::Result<()> {
             continue;
         }
 
-        found_kbd = true;
+        kbd_count += 1;
         if debug {
             eprintln!("[DEBUG] 被動監聽鍵盤: {} ({})", name, path.display());
         }
@@ -441,66 +453,99 @@ fn main() -> std::io::Result<()> {
         let kmap = Arc::clone(&key_map);
         let workers = Arc::clone(&worker_handles);
         let mods = Arc::clone(&mod_mask);
+        let f_enabled_ev = Arc::clone(&flag_enabled);
 
-        thread::spawn(move || loop {
-            match dev.fetch_events() {
-                Ok(events) => {
-                    for ev in events {
-                        if let EventSummary::Key(_, code, val) = ev.destructure() {
-                            if let Some(state) = kmap.get(&code.code()) {
-                                match val {
-                                    1 => {
-                                        state.held.store(true, Ordering::SeqCst);
-                                        state.press_seq.fetch_add(1, Ordering::SeqCst);
-                                        if let Some(t) = workers.get(&code.code()) {
-                                            t.unpark();
+        thread::spawn(move || {
+            let mut dev_held: HashSet<u16> = HashSet::new();
+            let mut dev_mods: u8 = 0;
+            loop {
+                match dev.fetch_events() {
+                    Ok(events) => {
+                        for ev in events {
+                            if let EventSummary::Key(_, code, val) = ev.destructure() {
+                                let kc = code.code();
+                                if let Some(state) = kmap.get(&kc) {
+                                    match val {
+                                        1 => {
+                                            if dev_held.insert(kc) {
+                                                if state.hold_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                                                    if emit_first
+                                                        && f_enabled_ev.load(Ordering::SeqCst)
+                                                        && mods.load(Ordering::SeqCst) == 0
+                                                    {
+                                                        state.emit_pending.store(true, Ordering::SeqCst);
+                                                    }
+                                                    state.press_seq.fetch_add(1, Ordering::SeqCst);
+                                                }
+                                                if let Some(t) = workers.get(&kc) {
+                                                    t.unpark();
+                                                }
+                                            }
                                         }
+                                        0 => {
+                                            if dev_held.remove(&kc) {
+                                                state.hold_count.fetch_sub(1, Ordering::SeqCst);
+                                                if let Some(t) = workers.get(&kc) {
+                                                    t.unpark();
+                                                }
+                                            }
+                                        }
+                                        _ => {}
                                     }
-                                    0 => {
-                                        state.held.store(false, Ordering::SeqCst);
-                                        if let Some(t) = workers.get(&code.code()) {
-                                            t.unpark();
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            } else {
-                                let bit = mod_bit(code);
-                                if bit != 0 {
-                                    if val == 1 {
-                                        mods.fetch_or(bit, Ordering::SeqCst);
-                                        for t in workers.values() {
-                                            t.unpark();
-                                        }
-                                    } else if val == 0 {
-                                        mods.fetch_and(!bit, Ordering::SeqCst);
-                                        for t in workers.values() {
-                                            t.unpark();
+                                } else {
+                                    let bit = mod_bit(code);
+                                    if bit != 0 {
+                                        if val == 1 {
+                                            dev_mods |= bit;
+                                            mods.fetch_or(bit, Ordering::SeqCst);
+                                            for t in workers.values() {
+                                                t.unpark();
+                                            }
+                                        } else if val == 0 {
+                                            dev_mods &= !bit;
+                                            mods.fetch_and(!bit, Ordering::SeqCst);
+                                            for t in workers.values() {
+                                                t.unpark();
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                }
-                Err(_) => {
-                    for state in kmap.values() {
-                        state.held.store(false, Ordering::SeqCst);
+                    Err(_) => {
+                        for kc in dev_held.drain() {
+                            if let Some(state) = kmap.get(&kc) {
+                                state.hold_count.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        }
+                        if dev_mods != 0 {
+                            mods.fetch_and(!dev_mods, Ordering::SeqCst);
+                        }
+                        for t in workers.values() {
+                            t.unpark();
+                        }
+                        break;
                     }
-                    mods.store(0, Ordering::SeqCst);
-                    for t in workers.values() {
-                        t.unpark();
-                    }
-                    break;
                 }
             }
         });
     }
 
-    if !found_kbd {
+    if kbd_count == 0 {
         eprintln!("未找到可用物理鍵盤設備");
         std::process::exit(1);
     }
+
+    println!(
+        "READY|albion-qspam|v0.2.2|no_grab_passthrough|keys={}|delay={}ms|interval={}ms|emit_first={}|devs={}",
+        registered_names.join(","),
+        initial_delay_ms,
+        spam_interval_ms,
+        emit_first,
+        kbd_count
+    );
+    let _ = std::io::stdout().flush();
 
     loop {
         thread::park();
